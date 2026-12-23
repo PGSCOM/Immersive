@@ -1194,6 +1194,18 @@ private:
             if (rejected) break;
         }
 
+        // Refused: closing with something of theirs unread (a headset sends its
+        // STREAM_CONFIG right behind the HELLO) resets the connection, and
+        // Windows then throws away our answer before they read it. So say we
+        // are done, and read until they are too, for a second at most.
+        if (rejected) {
+            shutdown(sock, 1);  // SHUT_WR / SD_SEND
+            set_recv_timeout(sock, 1);
+            char rest[1024];
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            while (std::chrono::steady_clock::now() < until && ::recv(sock, rest, sizeof(rest), 0) > 0) {}
+        }
+
         // Client disconnected
         {
             std::lock_guard<std::mutex> lock(clients_mutex_);

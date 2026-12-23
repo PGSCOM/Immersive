@@ -17,6 +17,7 @@
 #include "encoder/mf_encoder.h"
 
 #include <iostream>
+#include <mutex>
 #include <cstring>
 #include <vector>
 #include <algorithm>
@@ -135,6 +136,11 @@ public:
 
     bool initialize(const EncoderConfig& cfg) override {
 #ifdef _WIN32
+        // One at a time: NVIDIA's MFT refuses to activate (E_UNEXPECTED) while
+        // another is being set up, and each monitor's thread starts its own.
+        static std::mutex setup_mutex;
+        std::lock_guard<std::mutex> lock(setup_mutex);
+
         // Allow re-initialization (e.g. when the user selects another monitor)
         _shutdown();
 
@@ -158,13 +164,14 @@ public:
             return false;
         }
 
+        // Before the output type: encoders read their static properties (GOP,
+        // B-frames) when it is set, and NVIDIA's then keeps a keyframe every 60.
+        _apply_codec_api_tuning();
+
         if (!_configure_types()) {
             _shutdown();
             return false;
         }
-
-        // Best-effort low-latency tuning via ICodecAPI
-        _apply_codec_api_tuning();
 
         // Allocate NV12 scratch buffer
         nv12_buf_.resize(static_cast<size_t>(cfg.width) * cfg.height * 3 / 2);
@@ -504,6 +511,7 @@ private:
         } else if (config_.codec == VideoCodec::H265) {
             out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8);
         }
+        out_type->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING, config_.gop_size);
         SetRatio(out_type.Get(), MF_MT_FRAME_SIZE, config_.width, config_.height);
         SetRatio(out_type.Get(), MF_MT_FRAME_RATE, config_.fps, 1);
         SetRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);

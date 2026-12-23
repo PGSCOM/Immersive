@@ -287,6 +287,7 @@ namespace {
 }
 
 int main(int argc, char* argv[]) {
+    std::cout << std::unitbuf;  // a log sent to a file keeps its last lines if we are killed
     std::cout << "=== Immersive-2 Host v0.1.0 ===\n\n";
 
     // Register signal handlers for graceful shutdown

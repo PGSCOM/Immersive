@@ -30,6 +30,19 @@ jobs:
           sleep 3
           python host/tools/smoke_client.py || { cat host.log; exit 1; }
 
+      # Windows closes and buffers differently: these found what Linux hid.
+      - name: View-only, watcher and TLS tests
+        shell: bash
+        env:
+          IM2_TCP_PORT: 41700
+          IM2_UDP_PORT: 41701
+          PYTHONUTF8: 1
+        run: |
+          python -m pip install --quiet cryptography
+          for t in view_only_test watch_test tls_test; do
+            python host/tools/$t.py host/build/Release/immersive2_host.exe
+          done
+
       - name: Upload Host Artifact
         uses: actions/upload-artifact@v7
         with:

@@ -172,7 +172,11 @@ def check_tls(conf):
         fail(f"expected TLS 1.2 with ECDHE-ECDSA and AEAD, got {version} {cipher}")
     print(f"[tls] handshake: {version} {cipher} OK")
     der = s.getpeercert(binary_form=True)
+    # With more behind it, as the headset sends, and read late: what we sent
+    # after the HELLO must not make the host's close throw its answer away.
     s.sendall(hello("TlsTest", pin=0))
+    s.sendall(struct.pack("<BI", 0xFF, 0) * 50)
+    time.sleep(0.5)
     got = messages(s, 3, until=0x09)
     types = [t for t, _ in got]
     if types[:2] != [MSG_IDENTITY, 0x09] or got[1][1][:1] != b"\x01":
