@@ -65,6 +65,7 @@ signal room_permission_changed(peer_id: int, what: String, on: bool)
 signal room_mic_toggled(on: bool)
 ## "Show my screens to the room".
 signal room_share_toggled(on: bool)
+signal passthrough_hands_toggled(enabled: bool)
 
 # ---------------------------------------------------------------------------
 # Layout
@@ -122,8 +123,11 @@ var _pointer_hand := "right"
 var _ray_angle := 40.0
 var _face_me := false
 var _layers_enabled := false
+var _hands_enabled := true
 var _pin_visible := false
 var _last_pointer_uv := Vector2(0.5, 0.5)
+var _finger := FingerTouch.new()
+var _finger_down := false  ## the menu's button is held by a fingertip
 var _tab := 0
 ## The room as main.gd last pushed it (set_room): state (0 none, 1 joining,
 ## 2 in), host, address, pin, people, mic, share, pc (connected to the PC).
@@ -217,6 +221,7 @@ var _vs_tween: Tween
 # Space tab
 var _look_buttons: Dictionary = {}
 var _chk_layers: CheckButton
+var _chk_hands: CheckButton
 
 # Quality tab
 var _codec_buttons: Dictionary = {}
@@ -277,6 +282,8 @@ func _ready() -> void:
 func _process(delta: float) -> void:
 	if _drag:
 		_drag.update(delta)
+	if _finger.tick():
+		_finger_up()
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -294,6 +301,8 @@ func set_shown(show_it: bool) -> void:
 		_reposition_in_front_of_camera()
 	else:
 		hide()
+		_finger_up()
+		_finger.release()
 		_drag = null
 	# A SubViewport is not a Node3D: hiding this node does not stop it
 	# rendering, so switch it off explicitly while nobody looks at it.
@@ -376,6 +385,11 @@ func set_pointer_settings(hand: String, ray_angle: float, face_me: bool) -> void
 	_ray_angle = ray_angle
 	_face_me = face_me
 	_refresh_input_tab()
+
+func set_passthrough_hands(enabled: bool) -> void:
+	_hands_enabled = enabled
+	if _chk_hands:
+		_chk_hands.set_pressed_no_signal(enabled)
 
 func set_compositor_layers(enabled: bool, _supported: bool = true) -> void:
 	_layers_enabled = enabled
@@ -510,7 +524,43 @@ func ray_to_overlay_hit(ray_origin: Vector3, ray_direction: Vector3) -> Dictiona
 		return {"valid": false}
 	return {"valid": true, "uv": uv, "distance": t}
 
+## A fingertip at `tip` (world) on the menu; `who` tells the hands apart.
+## True while this hand owns it (see FingerTouch); rays wait meanwhile.
+func touch(who: int, tip: Vector3) -> bool:
+	if not visible or not _panel_mesh:
+		return false
+	var p := _panel_mesh.global_transform.affine_inverse() * tip
+	var uv := Vector2(p.x / panel_width + 0.5, 0.5 - p.y / panel_height)
+	var was := _finger.owner
+	if not _finger.touch(who, p.z, uv.x >= 0.0 and uv.x <= 1.0 and uv.y >= 0.0 and uv.y <= 1.0):
+		if was == who:
+			_finger_up()
+		return false
+	_inject_move(uv)
+	if _finger.pressed != _finger_down:
+		_finger_down = _finger.pressed
+		_inject_button(_finger_down, MOUSE_BUTTON_LEFT)
+	return true
+
+## True while the fingertip that owns it came close enough to rest its
+## hand's ray (FingerTouch.resting); hovering further out, the ray points on.
+func finger_rests() -> bool:
+	return _finger.owner >= 0 and _finger.resting
+
+func _finger_up() -> void:
+	if _finger_down:
+		_finger_down = false
+		_inject_button(false, MOUSE_BUTTON_LEFT)
+
 func inject_pointer_move(uv: Vector2) -> void:
+	if _finger.owner < 0:
+		_inject_move(uv)
+
+func inject_pointer_button(pressed: bool, button_index: int = MOUSE_BUTTON_LEFT) -> void:
+	if _finger.owner < 0:
+		_inject_button(pressed, button_index)
+
+func _inject_move(uv: Vector2) -> void:
 	_last_pointer_uv = uv
 	var px := uv * Vector2(VIEW_SIZE)
 	var ev := InputEventMouseMotion.new()
@@ -518,7 +568,7 @@ func inject_pointer_move(uv: Vector2) -> void:
 	ev.global_position = px
 	_viewport.push_input(ev)
 
-func inject_pointer_button(pressed: bool, button_index: int = MOUSE_BUTTON_LEFT) -> void:
+func _inject_button(pressed: bool, button_index: int) -> void:
 	var px := _last_pointer_uv * Vector2(VIEW_SIZE)
 	var ev := InputEventMouseButton.new()
 	ev.button_index = button_index
@@ -917,6 +967,7 @@ func _build_ui() -> void:
 	_panel_mesh.material_override = mat
 	_panel_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(_panel_mesh)
+	_panel_mesh.add_to_group(&"covers_hands")  # main.gd::_apply_hand_mask
 	grab_bar = GrabBar.new()
 	grab_bar.always_shown = true
 	grab_bar.position = Vector3(0.0, -panel_height / 2.0 - 0.045, 0.0)
@@ -1684,6 +1735,14 @@ func _build_space_tab(body: VBoxContainer) -> void:
 	var note := _label("Passthrough shows your room around the screens, on headsets that allow it.", 17, UiTheme.INK_3)
 	note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	body.add_child(note)
+	_chk_hands = CheckButton.new()
+	_chk_hands.text = "In passthrough, draw my hands over the screens"
+	_chk_hands.focus_mode = Control.FOCUS_NONE
+	_chk_hands.button_pressed = _hands_enabled
+	_chk_hands.toggled.connect(func(on):
+		_hands_enabled = on
+		passthrough_hands_toggled.emit(on))
+	body.add_child(_chk_hands)
 
 	var sp := Control.new()
 	sp.custom_minimum_size.y = 6
@@ -1735,7 +1794,7 @@ func _build_input_tab(body: VBoxContainer) -> void:
 		_emit_pointer_settings())
 	_slider_ray = r[0]
 	_lbl_ray_value = r[1]
-	var note := _label("Bare hands: put the controllers down and point. Look at the palm of your other hand and pinch to open this menu. Controller ray: 40° suits the Pico 4.", 17, UiTheme.INK_3)
+	var note := _label("Bare hands: put the controllers down and point. Pinch thumb and middle finger to right-click, or hold and move to scroll. Type on the keyboard with your fingertips. Look at the palm of your other hand and pinch to open this menu. Controller ray: 40° suits the Pico 4.", 17, UiTheme.INK_3)
 	note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	body.add_child(note)
 
