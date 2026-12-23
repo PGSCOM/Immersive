@@ -86,6 +86,7 @@ struct ClientState {
     /// headset asks for those, and a lost frame waits for the next one).
     bool                watcher = false;
     std::string         name;
+    std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
     struct FlowState {
         uint32_t first_frame = 0;  ///< this stream's first frame; older ACKs are the last stream's
         uint32_t last_sent = 0;
@@ -135,6 +136,9 @@ public:
     /// is dropped, and at most kMaxPending such sockets exist on top of
     /// --max-clients, so idle connections can't starve the real headset.
     static constexpr int      kHelloTimeoutS = 5;
+    /// The same for the whole of it: a byte now and then restarts the socket's
+    /// own timeout. Leaves room for the TLS handshake and the wrong-PIN delay.
+    static constexpr std::chrono::seconds kPairingTimeout{15};
     static constexpr uint32_t kMaxPending = 8;
 
     bool start(const ServerConfig& config) override {
@@ -729,6 +733,13 @@ private:
             int ready = select(static_cast<int>(tcp_socket_) + 1,
                                &readable, nullptr, nullptr, &tv);
             if (!running_) break;
+            // Connections that never paired make room.
+            {
+                const auto now = std::chrono::steady_clock::now();
+                std::lock_guard<std::mutex> lock(clients_mutex_);
+                for (auto& [id, c] : clients_)
+                    if (!c.authed && now - c.since > kPairingTimeout) shutdown(c.tcp_socket, SHUTDOWN_BOTH);
+            }
             if (ready == 0) continue;           // nothing pending, re-check running_
             if (ready < 0) {
                 std::cerr << "[Server] Accept wait failed\n";
@@ -788,6 +799,10 @@ private:
             suppress_sigpipe(client_sock);
             enable_keepalive(client_sock);
             set_recv_timeout(client_sock, kHelloTimeoutS);  // cleared once HELLO passes
+            // A client that stops reading must not wedge the sender (and
+            // clients_mutex_, so everyone) forever: a timed-out send drops
+            // the connection instead.
+            set_send_timeout(client_sock, 3);
             uint32_t client_id = next_client_id_++;
 
             {
@@ -969,10 +984,6 @@ private:
                     set_recv_timeout(sock, 0);  // paired: idle is fine now (keepalive covers dead peers)
                     if (tls) tls->set_timeout(0);
                     if (tcp_media) {
-                        // A client that stops reading must not wedge the
-                        // sender (and clients_mutex_) forever: a timed-out
-                        // send drops the connection instead.
-                        set_send_timeout(sock, 3);
                         // Each frame goes out at once (no Nagle wait for its
                         // tail), into a bounded kernel queue.
                         int on = 1, sndbuf = 1 << 20;

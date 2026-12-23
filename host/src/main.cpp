@@ -1078,11 +1078,14 @@ int main(int argc, char* argv[]) {
                     pkt.data.data(),
                     static_cast<uint32_t>(pkt.data.size()));
                 ctx->bytes += pkt.data.size();
-            }
-            if (!packets.empty()) {
+                // One number per packet: an encoder that was briefly busy
+                // hands over two at once, and the client drops the second of
+                // two frames with the same number without noticing a loss.
                 frame_high_water[monitor_id].store(frame_number);
                 frame_number++;  // number only frames actually sent
                 ctx->frames++;
+            }
+            if (!packets.empty()) {
                 last_sent = now;
                 watch.offer(pixels, w, h, pitch);
             }
@@ -1746,8 +1749,58 @@ int main(int argc, char* argv[]) {
             it = graveyard.erase(it);
         }
     };
+    bool was_view_only = view_only;
+#ifdef _WIN32
+    // Windows' own monitor layout: a monitor plugged in, unplugged, moved or
+    // at another resolution changes it. Cheap enough to look every pass.
+    auto monitor_layout = [] {
+        std::vector<LONG> v;
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR, HDC, LPRECT r, LPARAM out) -> BOOL {
+            auto& o = *reinterpret_cast<std::vector<LONG>*>(out);
+            o.insert(o.end(), {r->left, r->top, r->right, r->bottom});
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&v));
+        return v;
+    };
+    auto layout_known = monitor_layout();
+    auto layout_seen = layout_known;
+    auto layout_since = std::chrono::steady_clock::now();
+#endif
     while (g_running) {
         reap_graveyard(false);
+        // Switched to view-only with a button or key held: its release will
+        // be refused, so let go here.
+        if (view_only && !was_view_only) release_input();
+        was_view_only = view_only;
+#ifdef _WIN32
+        {
+            const auto layout = monitor_layout();
+            const auto now = std::chrono::steady_clock::now();
+            if (layout != layout_seen) {
+                layout_seen = layout;
+                layout_since = now;
+            } else if (layout != layout_known && !layout.empty() &&
+                       now - layout_since > std::chrono::seconds(1)) {  // it has settled
+                layout_known = layout;
+                std::cout << "[Host] The monitors changed, reading them again\n";
+                std::lock_guard<std::mutex> ops(ops_mutex);
+                refresh_displays(0xFF);
+                {
+                    std::scoped_lock lock(displays_mutex, input_scale_mutex);
+                    for (const auto& d : displays) {
+                        auto it = input_scale.find(d.id);
+                        if (it == input_scale.end() || !d.width || !d.height) continue;
+                        InputScale& sc = it->second;  // same stream size, new monitor size
+                        sc.sx *= static_cast<double>(d.width) / sc.native_w;
+                        sc.sy *= static_cast<double>(d.height) / sc.native_h;
+                        sc.native_w = d.width;
+                        sc.native_h = d.height;
+                    }
+                }
+                broadcast_monitor_list();
+            }
+        }
+#endif
         if (screen_off_client && (view_only || screen_off_client != input_client_id ||
                                   steady_ms() > screen_off_until_ms)) {
             std::lock_guard<std::mutex> ops(ops_mutex);

@@ -42,6 +42,10 @@ const REJECT_REASONS = {
   5: 'The host only takes encrypted connections from the network.',
 };
 const RECONNECT_DELAY_MS = 3000;
+const INPUT_PING_MS = 5000;
+// Partial frames kept at once: far more than reordering needs, and a bound on
+// what stray packets can make us hold.
+const MAX_PARTIAL_FRAMES = 64;
 // A slow reader (phone on bad Wi-Fi) must not buffer frames in our memory
 // without bound; past this much unsent data we skip frames for it.
 const MAX_CLIENT_BACKLOG = 4 * 1024 * 1024;
@@ -401,6 +405,15 @@ function sendRequestKeyframe(monitorId) {
   sendControlMessage(MSG_REQUEST_KEYFRAME, Buffer.from([monitorId & 0xff]));
 }
 
+// The host sends no periodic keyframes, so a reader that skipped frames gets
+// a picture again only if we ask for one. At most two a second: they are big.
+let keyframeAskedMs = 0;
+function askKeyframe() {
+  if (Date.now() - keyframeAskedMs < 500) return;
+  keyframeAskedMs = Date.now();
+  sendRequestKeyframe(state.monitorId);
+}
+
 // The host streams one codec at a time. Prefer H.264 whenever a VR/WebCodecs
 // reader is attached; otherwise serve MJPEG for the 2D preview. Only sends a
 // STREAM_CONFIG when the desired codec actually changes (each one restarts the
@@ -539,7 +552,10 @@ function parseMonitorList(payload) {
   }
 }
 
-function onUdpPacket(packet) {
+function onUdpPacket(packet, from) {
+  // Only the host we are connected to sends us video.
+  const hostAddress = tcpSocket && String(tcpSocket.remoteAddress).replace(/^::ffff:/u, '');
+  if (from.address !== hostAddress && !(isLoopback(from.address) && isLoopback(hostAddress))) return;
   if (packet && state.mediaKey) {
     packet = openSealed(packet, state.mediaKey);  // forged or plain: dropped
   }
@@ -579,6 +595,7 @@ function onUdpPacket(packet) {
       createdMs: Date.now(),
     };
     frameBuffer.set(key, entry);
+    if (frameBuffer.size > MAX_PARTIAL_FRAMES) frameBuffer.delete(frameBuffer.keys().next().value);
   }
 
   if (!entry.chunks[chunkIdx]) {
@@ -679,7 +696,11 @@ function pushFrameToVideoClients(frame, flags) {
     // until the next keyframe so it resyncs cleanly instead of smearing.
     if (res.writableLength > MAX_CLIENT_BACKLOG) res.im2WaitKey = true;
     if (res.im2WaitKey) {
-      if (!(flags & 1) || res.writableLength > MAX_CLIENT_BACKLOG) continue;
+      if (res.writableLength > MAX_CLIENT_BACKLOG) continue;
+      if (!(flags & 1)) {
+        askKeyframe();
+        continue;
+      }
       res.im2WaitKey = false;
     }
     try {
@@ -732,7 +753,9 @@ const clampInt = (v, lo, hi) => Math.min(hi, Math.max(lo, Math.round(Number(v) |
 // ev: { t: 'm', u, v, b, sy, sx } pointer (b = button mask: 1 left, 2 right,
 // 4 middle; sy/sx = wheel units, 120 a notch) or { t: 'k', vk, p } key.
 function handleInputEvent(src, ev) {
-  if (!ev || typeof ev !== 'object' || !inputLive()) return;
+  if (!ev || typeof ev !== 'object') return;
+  if (ev.t === 'i') askKeyframe(); // its decoder skipped frames
+  if (!inputLive()) return;
   if (ev.t === 'm') {
     const { width, height } = state.stream;
     src.monitorId = state.stream.monitorId;
@@ -773,9 +796,14 @@ function acceptWebSocket(req, socket) {
 
   const src = newInputSource();
   let buf = Buffer.alloc(0);
-  const done = () => releaseInput(src);
-  socket.on('close', done);
-  socket.on('error', () => socket.destroy());
+  // A headset that sleeps or leaves the Wi-Fi closes nothing: without an
+  // answer to our pings it is gone, and what it held down is released.
+  const ping = setInterval(() => socket.write(Buffer.from([0x89, 0x00])), INPUT_PING_MS);
+  socket.setTimeout(INPUT_PING_MS * 3, () => socket.destroy());
+  socket.on('close', () => {
+    clearInterval(ping);
+    releaseInput(src);
+  });
   socket.on('data', (chunk) => {
     buf = Buffer.concat([buf, chunk]);
     while (buf.length >= 2) {
@@ -940,6 +968,25 @@ function allowed(req, parsed) {
   return Boolean(cookie && sameKey(cookie[1]));
 }
 
+// The name this bridge is asked for: an address, localhost or this PC's name.
+// Any other could be a website's own domain pointed at 127.0.0.1 (DNS
+// rebinding): its page would count as this PC and as the same origin.
+function knownHost(req) {
+  const name = String(req.headers.host || '').replace(/:\d+$/u, '').replace(/^\[|\]$/gu, '').toLowerCase();
+  const own = os.hostname().toLowerCase();
+  return net.isIP(name) !== 0 || ['localhost', own, `${own}.local`].includes(name)
+    || (name.startsWith(`${own}.`) && name.endsWith('.ts.net')); // Tailscale's names
+}
+
+// The request's URL, or null: a malformed one must not throw out of a handler.
+function parseUrl(req) {
+  try {
+    return new URL(`http://localhost${req.url}`);
+  } catch (_) {
+    return null;
+  }
+}
+
 // A page from another site must not drive the bridge: its requests would
 // ride on the PC's own loopback (or the headset's cookie) and could click and
 // type on the PC. Browsers always send Origin on WebSocket handshakes and on
@@ -981,7 +1028,11 @@ function headsetUrls() {
 }
 
 const server = http.createServer(async (req, res) => {
-  const parsed = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const parsed = parseUrl(req);
+  if (!parsed || !knownHost(req)) {
+    sendJson(res, 400, { error: 'open the bridge by its address' });
+    return;
+  }
   if (req.method !== 'GET' && req.method !== 'HEAD' && !sameOrigin(req)) {
     sendJson(res, 403, { error: 'cross-site request refused' });
     return;
@@ -1128,8 +1179,9 @@ const server = http.createServer(async (req, res) => {
 
 // Input WebSocket at /input, behind the same access rules as every page.
 server.on('upgrade', (req, socket) => {
-  const parsed = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  if (parsed.pathname !== '/input' || !sameOrigin(req) || !allowed(req, parsed)) {
+  socket.on('error', () => socket.destroy());
+  const parsed = parseUrl(req);
+  if (!parsed || !knownHost(req) || parsed.pathname !== '/input' || !sameOrigin(req) || !allowed(req, parsed)) {
     socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
     return;
   }
