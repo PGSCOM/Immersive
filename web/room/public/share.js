@@ -18,6 +18,7 @@ export class Share {
     this.stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { max: 10 } }, audio: false });
     const [track] = this.stream.getVideoTracks();
     track.contentHint = 'text';
+    this.surface = track.getSettings().displaySurface;
     track.addEventListener('ended', () => this.stop());
     this.video = document.createElement('video');
     this.video.muted = true;

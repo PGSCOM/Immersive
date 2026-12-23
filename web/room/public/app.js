@@ -532,7 +532,6 @@ function frame(now) {
   if (!room) {
     // The way in, seen from above: you, and your name in your shadow.
     const tall = innerWidth <= 760;
-    const wide = !tall && innerWidth > 900;
     me.x = 0;
     me.y = HEAD_Y;
     me.z = 0;
@@ -541,8 +540,9 @@ function frame(now) {
     me.pitch = 0;
     me.body = me.yaw;
     me.lift = 0;
-    scene.eye = tall ? [2.1, 6.2, 9.4] : [wide ? 0.6 : 1.4, 4.1, 8];
-    scene.yaw = 0;
+    scene.eye = tall ? [2.1, 6.2, 9.4] : [0.6, 4.1, 8];
+    // Turned so that you stand in the middle of what the form leaves free.
+    scene.yaw = tall ? 0 : Math.atan($('join').getBoundingClientRect().right / 2 / innerHeight);
     scene.pitch = tall ? -0.74 : -0.4;
     scene.draw();
     return;
@@ -685,11 +685,17 @@ $('b-screen').addEventListener('click', async () => {
     return;
   }
   const s = new Share({
-    send: (w, h, jpeg) => link.bytes(FRAME, [0, w & 255, w >> 8, h & 255, h >> 8], jpeg),
+    send: (w, h, jpeg) => {
+      link.bytes(FRAME, [0, w & 255, w >> 8, h & 255, h >> 8], jpeg);
+      hang();
+      const q = scene.pics.get(`screen:${me.id}:0`);
+      if (q) q.dirty = true;
+    },
     backlog: () => (link.up ? link.backlog : Infinity),
     onEnd: () => {
       share = null;
       shareSpot = -1;
+      hang();
       publish();
       labels();
     },
@@ -755,6 +761,14 @@ function hang() {
     if (p.board) want.set(`board:${p.id}`, { x: p.board.x, w: p.board.w, h: p.board.w / BOARD_RATIO, source: boardOf(p.id).canvas });
   }
   if (boardUp) want.set(`board:${me.id}`, { ...boardUp, h: boardUp.w / BOARD_RATIO, source: boardOf(me.id).canvas });
+  // Ours too, but not a whole monitor: this page may be on it, and a picture
+  // of a picture of itself is no use to anyone.
+  for (const s of share?.canvas.width > 1 && share.surface !== 'monitor' ? profile().screens : []) {
+    const c = share.canvas;
+    const h = Math.min(s.w * c.height / c.width, s.w * 0.6);
+    want.set(`screen:${me.id}:${s.id}`, { x: s.x, w: h * c.width / c.height, h, source: c });
+    cloth ||= near(s.x, SCREEN_SPOTS[0]);
+  }
   for (const key of [...scene.pics.keys()]) if (!want.has(key)) scene.pics.delete(key);
   for (const [key, q] of want) scene.pics.set(key, { dirty: true, ...scene.pics.get(key), ...q });
   scene.idle = !cloth;

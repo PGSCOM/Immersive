@@ -11,11 +11,14 @@ It prints the addresses to open. Someone opens a room, then shares the link
 or the six-digit PIN (Room button). The first time on another device the
 browser warns about the certificate: the server made it itself. Browsers only
 give the microphone to secure pages, so the network address is always https.
+An antivirus that checks web traffic (Kaspersky, for one) may block that page
+instead of warning: continue from its details, or use `--tunnel`, whose
+certificate is a public one.
 
 | Option | |
 | --- | --- |
 | `--port N` | Default 19830 (TCP; TLS and plain on the same port, plain only for this computer). |
-| `--tunnel` | A public https address for people elsewhere, through Cloudflare's quick tunnels. Needs `cloudflared` installed. Anyone with the link can get in, and Cloudflare relays the traffic. |
+| `--tunnel` | A public https address for people elsewhere, through Cloudflare's quick tunnels. Needs a recent `cloudflared`; the address is shown once Cloudflare has published it. Anyone with the link can get in, and Cloudflare relays the traffic. |
 | `--no-discovery` | Do not answer headsets looking for rooms (UDP 19821). |
 
 ## What people can do

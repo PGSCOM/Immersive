@@ -7,11 +7,14 @@
 // a window and saves what the headset sees.
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 
 const root = path.join(__dirname, '..', '..');
 const shots = process.argv[2];
+// The phone (or headset) comes in over the network, so over TLS, as a real one does.
+const lan = Object.values(os.networkInterfaces()).flat().find((i) => i.family === 'IPv4' && !i.internal)?.address ?? '127.0.0.1';
 const wait = (ms) => new Promise((r) => { setTimeout(r, ms); });
 let fails = 0;
 function check(name, ok, more = '') {
@@ -51,7 +54,7 @@ async function main() {
 
     const args = ['--xr-mode', 'off', '--audio-driver', 'Dummy', ...(shots ? ['--rendering-driver', 'opengl3', '--resolution', '1280x800'] : ['--headless']),
       '--path', path.join(root, 'client', 'project'), '-s', path.join(root, 'client', 'tests', 'web_room_test.gd'), '--',
-      '--im2-room=web:127.0.0.1', `--im2-room-port=${port}`, `--im2-room-pin=${me.pin}`, '--im2-name=Ana', '--im2-tone', '--im2-board', '--im2-board-open',
+      `--im2-room=web:${lan}`, `--im2-room-port=${port}`, `--im2-room-pin=${me.pin}`, '--im2-name=Ana', '--im2-tone', '--im2-board', '--im2-board-open',
       ...(shots ? [`--shot=${path.join(shots, 'headset.png')}`] : [])];
     godot = spawn(process.env.GODOT || 'godot', args);
     let log = '';

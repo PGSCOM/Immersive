@@ -129,9 +129,10 @@ noscript { position: fixed; inset: auto 0 0; padding: 24px; background: var(--in
 @media (max-height: 480px) {
   :root { --bar: 60px; }
   #bar span { font-size: 16px; }
-  #bar button { grid-auto-flow: column; gap: 8px; align-content: center; align-items: center; padding: 6px 4px; }
+  #bar button { grid-auto-flow: column; gap: 8px; place-content: center; align-items: center; padding: 6px 4px; }
   #bar svg, #b-mic svg { width: 22px; height: 22px; }
   .panel { top: 0; height: auto; left: auto; width: 360px; }
   #join { left: 0; right: auto; bottom: 0; top: 0; width: 360px; max-height: none; }
+  h1 { font-size: 26px; }
 }
 @media (max-width: 760px) and (max-height: 480px) { #bar span { display: none; } }

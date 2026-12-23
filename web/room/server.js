@@ -5,6 +5,7 @@
 // See README.md next to this file.
 
 const dgram = require('dgram');
+const dns = require('dns').promises;
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
@@ -157,6 +158,18 @@ function answerDiscovery() {
   udp.bind(DISCOVERY_PORT);
 }
 
+// Whether Cloudflare has published the tunnel's name, asked of its own name
+// servers: any other would remember a "no" and keep saying it for minutes.
+async function published(host) {
+  const ns = await dns.resolveNs('trycloudflare.com');
+  const at = new dns.Resolver({ timeout: 3000, tries: 1 });
+  at.setServers(await dns.resolve4(ns[0]));
+  for (const end = Date.now() + 60000; Date.now() < end; await new Promise((r) => { setTimeout(r, 2000); })) {
+    if (await at.resolve4(host).catch(() => null)) return true;
+  }
+  return false;
+}
+
 // --tunnel: a public https address through Cloudflare's free quick tunnels, for
 // people on other networks. Only when asked: it puts this server on the internet.
 function openTunnel() {
@@ -164,16 +177,26 @@ function openTunnel() {
     { stdio: ['ignore', 'ignore', 'pipe'] });
   child.on('error', () => log('--tunnel needs cloudflared: https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/'));
   let seen = '';
+  let found = '';
   child.stderr.on('data', (d) => {
-    if (tunnelUrl) return;
+    if (found) return;
     seen = (seen + d).slice(-8192);
     const url = /https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/.exec(seen);
     if (!url) return;
-    [tunnelUrl] = url;
-    log(`From anywhere:   ${tunnelUrl}`);
+    [found] = url;
+    log('Making the public address: up to a minute');
+    published(new URL(found).host).catch(() => true).then((ok) => { // no name servers to ask from here: take its word
+      if (child.exitCode !== null) return;
+      if (!ok) {
+        log(`Cloudflare gave the address ${found} but has not published it. Update cloudflared and try again.`);
+        return;
+      }
+      tunnelUrl = found;
+      log(`From anywhere:   ${tunnelUrl}`);
+    });
   });
   child.on('exit', () => {
-    if (tunnelUrl) log('the tunnel closed: only this network can join now');
+    if (found) log('the tunnel closed: only this network can join now');
     tunnelUrl = '';
   });
   process.on('exit', () => child.kill());
