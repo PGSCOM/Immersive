@@ -116,6 +116,21 @@ share (watch code and certificate) like any member, so it could watch the
 shared screens. It still could not control the PC (watchers send no input)
 nor learn the PC's PIN.
 
+### Web rooms
+
+`web/room/server.js` relays everything, so whoever runs it could hear and see
+the room. The network reaches it only over TLS, with a certificate made once
+and kept in `~/.immersive2`. Browsers warn about it once; a headset does
+not check it, so someone in the middle of a first visit is not kept out (the
+same limit as a headset's room). With `--tunnel` Cloudflare ends the TLS and
+relays the traffic.
+
+Getting in takes the link's random code or the six-digit PIN; five
+wrong ones lock an address out for a minute. Names, chat and profiles are only ever shown as text, the page's
+policy allows no script but its own files, and WebSockets from other sites'
+pages are refused. A headset's watch code goes only to the people it lets
+watch, never into the profile kept for later joiners.
+
 ### Guessing the PIN
 
 Unchanged per address: half a second per wrong PIN, five lock that address
@@ -132,6 +147,8 @@ to find, in plain view of the log.
   fingerprint. Needs crypto the Godot client does not have.
 - **Checked room channel**: show the room's fingerprint next to its PIN, as
   for the PC, so joining a room is safe against a man in the middle too.
+- **Checked web room certificate** in the headset, once the room list can
+  carry its fingerprint.
 - **Fuzzing** of the host's message parsers (CI runs the host's network
   tests under AddressSanitizer and UndefinedBehaviorSanitizer; a fuzzer
   needs the parsers out of `server.cpp`'s handler loop first).

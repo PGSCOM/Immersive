@@ -10,6 +10,8 @@ Immersive-2 is an open-source "use your PC monitors in VR" system (an Immersed a
 - **`client/project/`** — Godot 4.7 + OpenXR VR client (Quest / Pico 4) that connects to the host, decodes the stream, and renders monitors as floating 3D panels.
 - **`web/`** — experimental WebXR client; `web/bridge/bridge.js` is a Node bridge that re-exposes the native TCP/UDP protocol as HTTP/MJPEG for browsers.
 
+People on phones and laptops join **web rooms** (`web/room/`, a Node server) together with headsets.
+
 Several headsets can also share a **multiplayer room** (avatars, voice, watching each other's screens; no server): the room runs between the Godot clients (ENet), and each PC streams its shared screens straight to the others as *watchers* (`protocol.h` WATCH_CODE / `HELLO_FLAG_WATCH`). See "Multiplayer rooms" under Architecture.
 
 `protocol/protocol.h` is the single shared definition of the wire format (message types, structs) and is included by both the C++ host and conceptually mirrored by the GDScript client. **`docs/PROTOCOL.md` is the human-written reference; it is kept in sync but `protocol.h` still wins when they disagree, so read the header directly when in doubt.** (`protocol/README.md` used to hold a second, drifting copy of that reference — it is now just a pointer.)
@@ -135,6 +137,15 @@ node web/bridge/bridge.js --connect --host 127.0.0.1 --tcp-port 19800 --udp-port
 ```
 
 Then open `http://localhost:19810/` (controls/preview) or `/vr.html` (WebXR scene). To a host on another PC the bridge connects over TLS (Node's `tls`, which can read the certificate: it pins by `--fingerprint`, or the first one it sees in that run) and opens the sealed video itself.
+
+### Web rooms (`web/room/`)
+
+```bash
+node web/room/server.js [--port N] [--tunnel] [--no-discovery]   # default 19830
+node web/room/test.js; node web/room/browser_test.js [shots]; GODOT=... node web/room/headset_test.js [shots]
+```
+
+One room for phones, laptops and headsets; no dependencies, no build step. `rooms.js` is the protocol (`docs/PROTOCOL.md` "Web rooms"), `public/` the page (raw WebGL2 in `scene.js`; `era.js` builds the place and people for both the page and, through `era-glb.js`, `client/project/place/era.glb`: rerun it after changing `era.js`). The page allows no inline script or style (CSP). `browser_test.js` drives two real Chromes with a fake microphone and screen; `headset_test.js` runs the real Godot client (`client/tests/web_room_test.gd`) in a room with a scripted phone. In Godot, `room.gd` is one room over two transports: ENet (`_peer`) or `web_link.gd` (`web`, WebSocket, comes back by itself with its key). `my_id()`/`host_id()` replace ENet's ids, JSON numbers become ints at the door (`_web_ink`, `_web_profile`), the public profile sent at join never carries `share`, and the Room node turns so that our seat is where we are (`_take_seat`). `web_place.gd` is the hilltop, `era.gdshader`/`hill_sky.gdshader` its look (the browser's formulas in display values: compatibility renders in sRGB, hence `OUTPUT_IS_SRGB`). `join_any()` tries a typed address as a web room first, then as a headset's. `--im2-room=web:IP`.
 
 ### CI (`.github/workflows/build.yml`)
 

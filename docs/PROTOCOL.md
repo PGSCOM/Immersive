@@ -70,7 +70,7 @@ on Android.
 | protocol_version | uint8 | |
 | tcp_port | uint16 LE | Control port to connect to |
 | monitor_count | uint8 | Number of displays |
-| flags | uint8 | Bit 0 `DISCOVERY_FLAG_PIN`: connecting needs the pairing PIN. Bit 1 `DISCOVERY_FLAG_VIEW_ONLY`: the PC shares its screens but takes no input (`--view-only`) |
+| flags | uint8 | Bit 0 `DISCOVERY_FLAG_PIN`: connecting needs the pairing PIN. Bit 1 `DISCOVERY_FLAG_VIEW_ONLY`: the PC shares its screens but takes no input (`--view-only`). Bit 2: a web room (below); `tcp_port` is then its web port and `monitor_count` how many people are in it |
 | host_name | char[64] | The PC's name, UTF-8, NUL-padded |
 
 ---
@@ -790,6 +790,37 @@ Client                                   Host
   |--- STREAM_STOP (0x06) (optional) ----->|
   |--- TCP disconnect -------------------->|
 ```
+
+---
+
+## Web rooms
+
+`web/room/server.js` has its own protocol: one WebSocket (`/ws`, TCP 19830,
+TLS except from the same computer) carries everything. `rooms.js` is the
+reference; `web/room/public/net.js` and `client/project/scripts/web_link.gd`
+speak it. Headsets find it with the discovery request above on UDP 19821.
+
+Text messages are JSON objects with a type `t`. The first is
+`{t: "join", create: true | code | pin, name, key?, profile?}`; the answer is
+`in` (your id, your `key` to come back with within 120 s, your seat
+`[x, z, yaw]`, the room, who is there) or `no {why}`.
+
+| `t` | Direction | |
+|-----|-----------|--|
+| `profile {p, to?}` | relayed, plus `from` | Name, `mic`, `hat`, `dye`, `task`, `stance` (-1/0/1), `screens`, `board`; from headsets also `share`. The one sent to everybody (no `to`) is kept for whoever joins later |
+| `ink {inked, to}`, `board {inked, first, to}`, `draw {ops, to}` | relayed | The whiteboard, as in headset rooms (`_take_ink`, `_take_board`, `_draw_on`) |
+| `chat {text}`, `hand {up}`, `question {text, no, yes}`, `focus {minutes}`, `lock {on}`, `remove {id}` | to server | `lock` and `remove` are the host's |
+| `room {...}` | to client | Host, PIN, lock, hands, question, focus left (ms), whenever one changes |
+| `joined`, `away`, `left` | to client | Someone came (or came back), lost the connection, is gone |
+| `ack {id}` | to server | That person's last picture arrived: send the next |
+
+Binary messages are `[type u8][from u16 LE][payload]` (the server fills in
+`from`): 1 = voice (20 ms of 16 kHz mono PCM-16), 2 = pose (22 float32,
+`Participant.pack_pose`), 3 = a picture of a shared screen (`[screen u8]
+[w u16 LE][h u16 LE][JPEG]`). A viewer has at most one picture of each sender
+on the way; the newest one waits, older ones are dropped.
+
+Positions are in the room's frame: metres, y up, the cloth at z = -8.6.
 
 ---
 

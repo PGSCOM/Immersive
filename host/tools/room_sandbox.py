@@ -104,7 +104,7 @@ def install_app():
     os.mkdir(proj)
     for name in ("project.godot", "export_presets.cfg", "openxr_action_map.tres"):
         shutil.copy(os.path.join(CLIENT_DIR, name), proj)
-    for name in ("scenes", "scripts", "shaders", "fonts", "addons"):
+    for name in ("scenes", "scripts", "shaders", "fonts", "hands", "place", "addons"):
         shutil.copytree(os.path.join(CLIENT_DIR, name), os.path.join(proj, name))
     r = subprocess.run(["godot", "--headless", "--audio-driver", "Dummy", "--xr-mode", "off", "--path", proj,
                         "--install-android-build-template", "--export-debug", "Android", apk],

@@ -390,6 +390,19 @@ eye buffer. Godot punches a hole where the layer is, so the menu, keyboard and
 pointer still draw in front. Off by default; turn it off again if a runtime
 shows the screens wrong.
 
+### Web rooms: phones, laptops and headsets together
+
+```bash
+node web/room/server.js
+```
+
+Open the address it prints, open a room and send the link: people join from
+Chrome or Safari on a phone or a laptop, or from a headset, and talk on the
+same hilltop floor. Voice, shared screens, a whiteboard, raised hands,
+questions people answer by walking to a side, a focus timer and chat. Nothing
+to install but Node 18. `--tunnel` gives a public address for people elsewhere.
+Everything else: [web/room/README.md](web/room/README.md).
+
 ### Multiplayer rooms
 
 Several people, each with their own PC, in one space: you see each other's
@@ -475,6 +488,7 @@ leaves, the room closes), and each shared screen comes straight from its PC.
 - [x] Audio streaming (WASAPI loopback → UDP → AudioStreamGenerator)
 - [x] Multi-client support (up to 4 simultaneous VR headsets, `--max-clients N`)
 - [x] Multiplayer rooms: avatars, voice, watching each other's shared screens (no server)
+- [x] Web rooms: phones, laptops and headsets in one room (`web/room/`)
 - [x] H.264 hardware decode on Android (MediaCodec path via Godot GPU Shader YUV→RGBA conversion)
 - [x] IDD virtual display driver (Auto-creates self-signed certificates, no test-signing or WHQL required)
 

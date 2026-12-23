@@ -1,5 +1,7 @@
 # Immersive-2 Web Client (WebXR)
 
+Looking for rooms that phones and laptops join? See [room/](room/README.md).
+
 This folder contains an experimental browser client for Immersive-2.
 
 ## Components

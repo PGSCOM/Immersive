@@ -283,6 +283,8 @@ jobs:
           cp -R "${CLIENT_DIR}/project/scripts" "${CI_PROJECT_DIR}/scripts"
           cp -R "${CLIENT_DIR}/project/shaders" "${CI_PROJECT_DIR}/shaders"
           cp -R "${CLIENT_DIR}/project/fonts" "${CI_PROJECT_DIR}/fonts"
+          cp -R "${CLIENT_DIR}/project/hands" "${CI_PROJECT_DIR}/hands"
+          cp -R "${CLIENT_DIR}/project/place" "${CI_PROJECT_DIR}/place"
           # MUST copy addons/: this holds the im2_decoder editor export plugin
           # and its MediaCodec AAR. Without it the EditorExportPlugin never runs,
           # the AAR is not bundled, and the APK ships with NO hardware decoder
@@ -347,6 +349,21 @@ jobs:
       - name: End-to-end test (host + headless client)
         timeout-minutes: 15
         run: python3 host/tools/e2e_test.py
+
+      - uses: actions/setup-node@v4
+        if: ${{ !cancelled() }}
+        with:
+          node-version: 22
+
+      # Web rooms: the server over real sockets, two real browsers, and the
+      # headset client in one room with a phone.
+      - name: Web room tests
+        if: ${{ !cancelled() }}
+        timeout-minutes: 6
+        run: |
+          node web/room/test.js
+          node web/room/browser_test.js
+          node web/room/headset_test.js
 
       # The real client streaming the --stub host, driven by
       # client/tests/demo_video_test.gd (move, pull, resize, snap, menu) and
