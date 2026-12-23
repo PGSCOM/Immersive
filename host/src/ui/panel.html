@@ -518,6 +518,7 @@ body {
           <button class="btn" id="newPin" type="button">New PIN</button>
         </div>
         <p class="caption">Type this PIN in the headset when it asks. The headset finds <b class="pc-name">this PC</b> by itself.</p>
+        <p class="caption" id="identityLine" hidden>The headset shows this PC's code next to the PIN prompt: <b class="data" id="identity"></b>. If it shows another one, do not type the PIN.</p>
       </div>
       <div id="openView" hidden>
         <p class="open-title">Open to this network</p>
@@ -731,7 +732,9 @@ function renderHeadsets(list) {
     if (h.usb) link.firstChild.className = "";
     const grid = li.querySelector(".streams");
     const cells = [];
-    if (!live) cells.push(el("span", "idle", "Connected, not showing any screen yet."));
+    if (!live) cells.push(el("span", "idle", h.watching
+      ? "Watches the screens shared with its room. It cannot control this PC."
+      : "Connected, not showing any screen yet."));
     for (const s of h.streams) {
       const r = rate(`${h.id}:${s.monitor}`, s.frames, s.bytes);
       cells.push(
@@ -774,6 +777,8 @@ function render(s) {
   $("pcFact").hidden = !paired;
   $("frameFoot").hidden = false;
   if (!pinScramble) showPin(s.pin.value);
+  $("identity").textContent = s.pin.identity || "";
+  $("identityLine").hidden = !s.pin.identity;
   if (paired) renderHeadsets(s.headsets);
 
   const st = s.settings;

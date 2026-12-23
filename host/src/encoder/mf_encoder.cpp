@@ -17,6 +17,7 @@
 #include "encoder/mf_encoder.h"
 
 #include <iostream>
+#include <mutex>
 #include <cstring>
 #include <vector>
 #include <algorithm>
@@ -135,6 +136,11 @@ public:
 
     bool initialize(const EncoderConfig& cfg) override {
 #ifdef _WIN32
+        // One at a time: NVIDIA's MFT refuses to activate (E_UNEXPECTED) while
+        // another is being set up, and each monitor's thread starts its own.
+        static std::mutex setup_mutex;
+        std::lock_guard<std::mutex> lock(setup_mutex);
+
         // Allow re-initialization (e.g. when the user selects another monitor)
         _shutdown();
 
@@ -158,13 +164,14 @@ public:
             return false;
         }
 
+        // Before the output type: encoders read their static properties (GOP,
+        // B-frames) when it is set, and NVIDIA's then keeps a keyframe every 60.
+        _apply_codec_api_tuning();
+
         if (!_configure_types()) {
             _shutdown();
             return false;
         }
-
-        // Best-effort low-latency tuning via ICodecAPI
-        _apply_codec_api_tuning();
 
         // Allocate NV12 scratch buffer
         nv12_buf_.resize(static_cast<size_t>(cfg.width) * cfg.height * 3 / 2);
@@ -190,6 +197,8 @@ public:
         initialized_         = true;
         frame_count_         = 0;
         need_input_credits_  = 0;
+        broken_              = false;
+        starved_             = 0;
         force_keyframe_      = true;  // first delivered frame must be a keyframe
         return true;
 #else
@@ -206,7 +215,18 @@ public:
             uint32_t       pitch,
             uint64_t       timestamp_us) override
     {
-        if (!initialized_ || !bgra_data) return {};
+#ifdef _WIN32
+        // The session died (GPU reset, driver update): make a new one, once a
+        // second at most. It starts with a keyframe.
+        const auto now = std::chrono::steady_clock::now();
+        if (broken_ && now >= retry_at_) {
+            retry_at_ = now + std::chrono::seconds(1);
+            const EncoderConfig cfg = config_;
+            std::cerr << "[MfEncoder] The encoder stopped working, starting it again\n";
+            broken_ = !initialize(cfg);
+        }
+#endif
+        if (!initialized_ || broken_ || !bgra_data) return {};
 
 #ifdef _WIN32
         if (width != config_.width || height != config_.height) {
@@ -256,6 +276,7 @@ public:
             HRESULT hr = mft_->ProcessInput(0, sample.Get(), 0);
             if (FAILED(hr)) {
                 std::cerr << "[MfEncoder] ProcessInput failed (0x" << std::hex << hr << ")\n";
+                broken_ = true;
                 return {};
             }
             // Drain all currently available output
@@ -355,6 +376,9 @@ private:
     bool                  force_keyframe_  = false;
     uint32_t              frame_count_     = 0;
     int                   need_input_credits_ = 0;
+    bool                  broken_ = false;  ///< takes no more frames: encode() starts it again
+    int                   starved_ = 0;     ///< frames in a row it did not ask for
+    std::chrono::steady_clock::time_point retry_at_{};
     std::vector<uint8_t>  nv12_buf_;
 
     // Cached SPS/PPS (Annex-B) pulled from MF_MT_MPEG_SEQUENCE_HEADER. The MF
@@ -487,6 +511,7 @@ private:
         } else if (config_.codec == VideoCodec::H265) {
             out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8);
         }
+        out_type->SetUINT32(MF_MT_MAX_KEYFRAME_SPACING, config_.gop_size);
         SetRatio(out_type.Get(), MF_MT_FRAME_SIZE, config_.width, config_.height);
         SetRatio(out_type.Get(), MF_MT_FRAME_RATE, config_.fps, 1);
         SetRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
@@ -670,10 +695,13 @@ private:
             HRESULT hr = mft_->ProcessInput(0, sample, 0);
             if (FAILED(hr)) {
                 std::cerr << "[MfEncoder] ProcessInput failed (0x" << std::hex << hr << ")\n";
+                broken_ = true;
             } else {
                 need_input_credits_--;
+                starved_ = 0;
             }
         } else {
+            if (++starved_ >= 10) broken_ = true;  // a second without taking a frame
             std::cerr << "[MfEncoder] Encoder did not request input in time, dropping frame\n";
         }
 
@@ -702,6 +730,9 @@ private:
             break;
         case METransformDrainComplete:
             if (drained_out) *drained_out = true;
+            break;
+        case MEError:
+            broken_ = true;
             break;
         default:
             break;
@@ -760,6 +791,7 @@ private:
         }
         if (FAILED(hr)) {
             std::cerr << "[MfEncoder] ProcessOutput failed (0x" << std::hex << hr << ")\n";
+            broken_ = true;
             return false;
         }
 

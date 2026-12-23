@@ -49,16 +49,8 @@ public:
     bool start() override {
         if (capturing_) return true;
 
-        // Initialize COM (for this thread)
-        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        com_owned_ = SUCCEEDED(hr);
-
-        if (!_open_device()) {
-            if (com_owned_) CoUninitialize();
-            com_owned_ = false;
-            return false;
-        }
-
+        // The capture thread opens the device, and keeps trying while there is
+        // none (no output plugged in yet): sound then starts by itself.
         capturing_    = true;
         resample_pos_ = 0.0;
         accumulator_.clear();
@@ -74,15 +66,6 @@ public:
 
         if (capture_thread_.joinable()) capture_thread_.join();
 
-        if (audio_client_) {
-            audio_client_->Stop();
-            audio_client_.Reset();
-            capture_client_.Reset();
-        }
-        if (com_owned_) {
-            CoUninitialize();
-            com_owned_ = false;
-        }
         std::cout << "[AudioCapture] Stopped\n";
     }
 
@@ -108,12 +91,12 @@ private:
     uint32_t                    mix_sample_rate_ = 48000;
     uint8_t                     mix_channels_    = 2;
     uint8_t                     mix_bits_        = 16;
-    bool                        com_owned_       = false;
+    std::wstring                device_id_;            ///< the endpoint being captured
+    bool                        no_device_said_ = false;
 
     /// Open the current default render endpoint in loopback mode and start
-    /// it. Called by start() and again from the capture thread when the
-    /// device goes away (headphones plugged in, Bluetooth connected), which
-    /// changes the default endpoint. Both threads are in the MTA.
+    /// it. Capture thread only: at the start, and again when the device goes
+    /// away or another one becomes the default (headphones, Bluetooth).
     bool _open_device() {
         // Get the default audio render endpoint
         ComPtr<IMMDeviceEnumerator> enumerator;
@@ -129,10 +112,13 @@ private:
         ComPtr<IMMDevice> device;
         hr = enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device);
         if (FAILED(hr)) {
-            std::cerr << "[AudioCapture] GetDefaultAudioEndpoint failed (0x"
-                      << std::hex << hr << std::dec << ")\n";
+            if (!no_device_said_)
+                std::cerr << "[AudioCapture] No sound output yet (0x"
+                          << std::hex << hr << std::dec << "), waiting for one\n";
+            no_device_said_ = true;
             return false;
         }
+        no_device_said_ = false;
 
         // Activate IAudioClient
         ComPtr<IAudioClient> audio_client;
@@ -197,6 +183,7 @@ private:
 
         audio_client_   = audio_client;
         capture_client_ = capture_client;
+        device_id_      = _id_of(device.Get());
         resample_pos_   = 0.0;
 
         std::cout << "[AudioCapture] WASAPI loopback started ("
@@ -204,6 +191,39 @@ private:
                   << (int)mix_channels_ << " ch, "
                   << (int)mix_bits_ << " bit)\n";
         return true;
+    }
+
+    static std::wstring _id_of(IMMDevice* device) {
+        LPWSTR id = nullptr;
+        if (!device || FAILED(device->GetId(&id)) || !id) return {};
+        std::wstring s(id);
+        CoTaskMemFree(id);
+        return s;
+    }
+
+    /// Another output is the default now. The old one stays open and valid,
+    /// just silent, so nothing else tells.
+    bool _default_changed() const {
+        ComPtr<IMMDeviceEnumerator> enumerator;
+        ComPtr<IMMDevice> device;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                    IID_PPV_ARGS(&enumerator))) ||
+            FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device))) return false;
+        const std::wstring id = _id_of(device.Get());
+        return !id.empty() && id != device_id_;
+    }
+
+    void _close_device() {
+        if (audio_client_) audio_client_->Stop();
+        capture_client_.Reset();
+        audio_client_.Reset();
+    }
+
+    /// Until one opens or we stop, a try a second.
+    void _open_when_possible() {
+        while (capturing_ && !_open_device()) {
+            for (int i = 0; i < 20 && capturing_; ++i) Sleep(50);
+        }
     }
 
     void _capture_loop() {
@@ -216,9 +236,21 @@ private:
         DWORD task_index = 0;
         HANDLE task = AvSetMmThreadCharacteristicsW(L"Audio", &task_index);
 
+        _open_when_possible();
+        ULONGLONG checked = GetTickCount64();
         while (capturing_) {
             // Sleep ~5 ms between polls
             Sleep(5);
+
+            if (GetTickCount64() - checked > 1000) {
+                checked = GetTickCount64();
+                if (_default_changed()) {
+                    std::cout << "[AudioCapture] The default output changed, following it\n";
+                    _close_device();
+                    _open_when_possible();
+                    continue;
+                }
+            }
 
             UINT32 next_packet_size = 0;
             HRESULT hr = capture_client_->GetNextPacketSize(&next_packet_size);
@@ -228,12 +260,8 @@ private:
                 // silent for the rest of the session.
                 std::cerr << "[AudioCapture] Audio device lost (0x" << std::hex << hr
                           << std::dec << "), reopening the default output...\n";
-                audio_client_->Stop();
-                capture_client_.Reset();
-                audio_client_.Reset();
-                while (capturing_ && !_open_device()) {
-                    for (int i = 0; i < 20 && capturing_; ++i) Sleep(50);
-                }
+                _close_device();
+                _open_when_possible();
                 continue;
             }
 
@@ -256,6 +284,7 @@ private:
             }
         }
 
+        _close_device();
         if (task) AvRevertMmThreadCharacteristics(task);
         if (thread_com) CoUninitialize();
     }

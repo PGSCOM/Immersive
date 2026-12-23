@@ -6,6 +6,7 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const net = require('net');
+const tls = require('tls');
 const dgram = require('dgram');
 const crypto = require('crypto');
 
@@ -21,6 +22,7 @@ const MSG_INPUT_MOUSE = 0x10;
 const MSG_INPUT_KEYBOARD = 0x11;
 const MSG_STREAM_CONFIG = 0x21;
 const MSG_REQUEST_KEYFRAME = 0x31;
+const MSG_MEDIA_KEY = 0x28;
 
 const VIDEO_HEADER_SIZE = 9;
 
@@ -37,8 +39,13 @@ const REJECT_REASONS = {
   2: 'Wrong PIN. Check the PIN printed in the host console.',
   3: 'The host is full (--max-clients). Retrying in a few seconds.',
   4: 'Too many wrong PINs from this address. Wait a minute, then try again.',
+  5: 'The host only takes encrypted connections from the network.',
 };
 const RECONNECT_DELAY_MS = 3000;
+const INPUT_PING_MS = 5000;
+// Partial frames kept at once: far more than reordering needs, and a bound on
+// what stray packets can make us hold.
+const MAX_PARTIAL_FRAMES = 64;
 // A slow reader (phone on bad Wi-Fi) must not buffer frames in our memory
 // without bound; past this much unsent data we skip frames for it.
 const MAX_CLIENT_BACKLOG = 4 * 1024 * 1024;
@@ -75,6 +82,13 @@ const state = {
   // on the host side, so a bridge on the PC itself needs none.
   pin: 0,
   pinRequired: false,
+  // A host off this PC is reached over TLS (docs/SECURITY.md). fingerprint:
+  // the code the PC shows next to its PIN, which its certificate must match
+  // (--fingerprint, or the first one seen this run); identity: the one seen.
+  fingerprint: null,
+  identity: null,
+  // MEDIA_KEY: UDP video then comes sealed with it (null: plain).
+  mediaKey: null,
   rejectReason: null,
   hostName: '',
   // HELLO_ACK flags: the host takes no input / can make virtual monitors.
@@ -135,6 +149,13 @@ function parseArgs(argv) {
         process.exit(1);
       }
       i += 1;
+    } else if (arg === '--fingerprint' && next) {
+      options.fingerprint = parseFingerprint(next);
+      if (!options.fingerprint) {
+        process.stderr.write('[WebBridge] --fingerprint takes the 16 hex digits the host prints as Identity\n');
+        process.exit(1);
+      }
+      i += 1;
     } else if (arg === '--open') {
       options.open = true;
     } else if (arg === '--connect') {
@@ -143,6 +164,33 @@ function parseArgs(argv) {
   }
 
   return options;
+}
+
+// "C175 98B2 31A4 9F12" from 16 hex digits, spaces optional; null otherwise.
+function parseFingerprint(value) {
+  const hex = String(value ?? '').replace(/\s/g, '').toUpperCase();
+  return /^[0-9A-F]{16}$/.test(hex) ? hex.match(/.{4}/g).join(' ') : null;
+}
+
+// The host's fingerprint of a certificate: the first 8 bytes of SHA-256 over
+// its DER, as the host prints it.
+function fingerprintOf(der) {
+  return parseFingerprint(crypto.createHash('sha256').update(der).digest('hex').slice(0, 16));
+}
+
+// A sealed UDP datagram (docs/PROTOCOL.md, Sealed datagrams), opened with
+// MEDIA_KEY; null if it was not sealed with it.
+function openSealed(pkt, key) {
+  const n = pkt.length;
+  if (n < 48 || (n - 32) % 16 !== 0) return null;
+  const tag = crypto.createHmac('sha256', key.subarray(16, 48)).update(pkt.subarray(0, n - 16)).digest();
+  if (!crypto.timingSafeEqual(tag.subarray(0, 16), pkt.subarray(n - 16))) return null;
+  try {
+    const d = crypto.createDecipheriv('aes-128-cbc', key.subarray(0, 16), pkt.subarray(0, 16));
+    return Buffer.concat([d.update(pkt.subarray(16, n - 16)), d.final()]);
+  } catch (_) {
+    return null;
+  }
 }
 
 // 6 digits (the host's PINs are 100000-999999); '' / 0 clears it.
@@ -189,16 +237,37 @@ function connectHost() {
   state.viewOnly = false;
   state.virtualDisplays = false;
   state.rejectReason = null;
+  state.mediaKey = null;
   bindUdpSocket();
 
   // Every handler checks it still owns the link: a destroyed socket's
   // 'close' fires a tick later and used to mark the NEW connection down.
-  const sock = new net.Socket();
+  // Off this PC: TLS, and the PIN only to the certificate whose code the PC
+  // shows (--fingerprint), or the first one seen this run.
+  const encrypted = !state.host.startsWith('127.') && state.host !== 'localhost';
+  const sock = encrypted
+    ? tls.connect({ host: state.host, port: state.tcpPort, servername: 'immersive-host',
+      rejectUnauthorized: false, minVersion: 'TLSv1.2' })
+    : new net.Socket();
   tcpSocket = sock;
   sock.setNoDelay(true);
 
-  sock.on('connect', () => {
+  sock.on(encrypted ? 'secureConnect' : 'connect', () => {
     if (tcpSocket !== sock) return;
+    if (encrypted) {
+      const seen = fingerprintOf(sock.getPeerCertificate().raw);
+      state.identity = seen;
+      if (state.fingerprint && seen !== state.fingerprint) {
+        state.wantConnected = false;
+        setLastError(`The PC at ${state.host} shows the code ${seen}, not ${state.fingerprint}: not sending it the PIN.`);
+        sock.destroy();
+        return;
+      }
+      if (!state.fingerprint) {
+        state.fingerprint = seen;
+        log(`The PC's code is ${seen}: check the PC shows the same (or pass --fingerprint).`);
+      }
+    }
     state.connected = true;
     state.lastError = null;
     state.lastRequestedCodec = null;
@@ -227,7 +296,7 @@ function connectHost() {
   });
 
   try {
-    sock.connect(state.tcpPort, state.host);
+    if (!encrypted) sock.connect(state.tcpPort, state.host);
   } catch (err) {
     // A bad port throws synchronously; don't leave a dead socket around.
     tcpSocket = null;
@@ -336,6 +405,15 @@ function sendRequestKeyframe(monitorId) {
   sendControlMessage(MSG_REQUEST_KEYFRAME, Buffer.from([monitorId & 0xff]));
 }
 
+// The host sends no periodic keyframes, so a reader that skipped frames gets
+// a picture again only if we ask for one. At most two a second: they are big.
+let keyframeAskedMs = 0;
+function askKeyframe() {
+  if (Date.now() - keyframeAskedMs < 500) return;
+  keyframeAskedMs = Date.now();
+  sendRequestKeyframe(state.monitorId);
+}
+
 // The host streams one codec at a time. Prefer H.264 whenever a VR/WebCodecs
 // reader is attached; otherwise serve MJPEG for the 2D preview. Only sends a
 // STREAM_CONFIG when the desired codec actually changes (each one restarts the
@@ -404,6 +482,8 @@ function handleControlMessage(type, payload) {
     // Only the user can fix a PIN problem: this attempt is over. (The host
     // closes right after; 'close' retries only a full host.)
     if (reason !== 3) state.wantConnected = false;
+  } else if (type === MSG_MEDIA_KEY) {
+    if (payload.length === 48) state.mediaKey = Buffer.from(payload);
   } else if (type === MSG_MONITOR_LIST) {
     state.pinRequired = false;
     parseMonitorList(payload);
@@ -472,7 +552,13 @@ function parseMonitorList(payload) {
   }
 }
 
-function onUdpPacket(packet) {
+function onUdpPacket(packet, from) {
+  // Only the host we are connected to sends us video.
+  const hostAddress = tcpSocket && String(tcpSocket.remoteAddress).replace(/^::ffff:/u, '');
+  if (from.address !== hostAddress && !(isLoopback(from.address) && isLoopback(hostAddress))) return;
+  if (packet && state.mediaKey) {
+    packet = openSealed(packet, state.mediaKey);  // forged or plain: dropped
+  }
   if (!packet || packet.length < VIDEO_HEADER_SIZE) {
     return;
   }
@@ -509,6 +595,7 @@ function onUdpPacket(packet) {
       createdMs: Date.now(),
     };
     frameBuffer.set(key, entry);
+    if (frameBuffer.size > MAX_PARTIAL_FRAMES) frameBuffer.delete(frameBuffer.keys().next().value);
   }
 
   if (!entry.chunks[chunkIdx]) {
@@ -609,7 +696,11 @@ function pushFrameToVideoClients(frame, flags) {
     // until the next keyframe so it resyncs cleanly instead of smearing.
     if (res.writableLength > MAX_CLIENT_BACKLOG) res.im2WaitKey = true;
     if (res.im2WaitKey) {
-      if (!(flags & 1) || res.writableLength > MAX_CLIENT_BACKLOG) continue;
+      if (res.writableLength > MAX_CLIENT_BACKLOG) continue;
+      if (!(flags & 1)) {
+        askKeyframe();
+        continue;
+      }
       res.im2WaitKey = false;
     }
     try {
@@ -662,7 +753,9 @@ const clampInt = (v, lo, hi) => Math.min(hi, Math.max(lo, Math.round(Number(v) |
 // ev: { t: 'm', u, v, b, sy, sx } pointer (b = button mask: 1 left, 2 right,
 // 4 middle; sy/sx = wheel units, 120 a notch) or { t: 'k', vk, p } key.
 function handleInputEvent(src, ev) {
-  if (!ev || typeof ev !== 'object' || !inputLive()) return;
+  if (!ev || typeof ev !== 'object') return;
+  if (ev.t === 'i') askKeyframe(); // its decoder skipped frames
+  if (!inputLive()) return;
   if (ev.t === 'm') {
     const { width, height } = state.stream;
     src.monitorId = state.stream.monitorId;
@@ -703,9 +796,14 @@ function acceptWebSocket(req, socket) {
 
   const src = newInputSource();
   let buf = Buffer.alloc(0);
-  const done = () => releaseInput(src);
-  socket.on('close', done);
-  socket.on('error', () => socket.destroy());
+  // A headset that sleeps or leaves the Wi-Fi closes nothing: without an
+  // answer to our pings it is gone, and what it held down is released.
+  const ping = setInterval(() => socket.write(Buffer.from([0x89, 0x00])), INPUT_PING_MS);
+  socket.setTimeout(INPUT_PING_MS * 3, () => socket.destroy());
+  socket.on('close', () => {
+    clearInterval(ping);
+    releaseInput(src);
+  });
   socket.on('data', (chunk) => {
     buf = Buffer.concat([buf, chunk]);
     while (buf.length >= 2) {
@@ -795,6 +893,8 @@ function getPublicStatus() {
     pinRequired: state.pinRequired,
     rejectReason: state.rejectReason,
     hasPin: state.pin > 0,
+    identity: state.identity,
+    encrypted: Boolean(state.mediaKey),
     wantConnected: state.wantConnected,
     headsetUrls: headsetUrls(),
     requestedCodec: state.lastRequestedCodec,
@@ -868,6 +968,25 @@ function allowed(req, parsed) {
   return Boolean(cookie && sameKey(cookie[1]));
 }
 
+// The name this bridge is asked for: an address, localhost or this PC's name.
+// Any other could be a website's own domain pointed at 127.0.0.1 (DNS
+// rebinding): its page would count as this PC and as the same origin.
+function knownHost(req) {
+  const name = String(req.headers.host || '').replace(/:\d+$/u, '').replace(/^\[|\]$/gu, '').toLowerCase();
+  const own = os.hostname().toLowerCase();
+  return net.isIP(name) !== 0 || ['localhost', own, `${own}.local`].includes(name)
+    || (name.startsWith(`${own}.`) && name.endsWith('.ts.net')); // Tailscale's names
+}
+
+// The request's URL, or null: a malformed one must not throw out of a handler.
+function parseUrl(req) {
+  try {
+    return new URL(`http://localhost${req.url}`);
+  } catch (_) {
+    return null;
+  }
+}
+
 // A page from another site must not drive the bridge: its requests would
 // ride on the PC's own loopback (or the headset's cookie) and could click and
 // type on the PC. Browsers always send Origin on WebSocket handshakes and on
@@ -909,7 +1028,11 @@ function headsetUrls() {
 }
 
 const server = http.createServer(async (req, res) => {
-  const parsed = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const parsed = parseUrl(req);
+  if (!parsed || !knownHost(req)) {
+    sendJson(res, 400, { error: 'open the bridge by its address' });
+    return;
+  }
   if (req.method !== 'GET' && req.method !== 'HEAD' && !sameOrigin(req)) {
     sendJson(res, 403, { error: 'cross-site request refused' });
     return;
@@ -924,10 +1047,19 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && parsed.pathname === '/api/connect') {
     try {
       const body = await parseJsonBody(req);
+      const oldHost = state.host;
       state.host = body.host || state.host;
       state.tcpPort = Number(body.tcpPort || state.tcpPort);
       state.udpPort = Number(body.udpPort || state.udpPort);
       state.monitorId = Number(body.monitorId ?? state.monitorId);
+      if (state.host !== oldHost) state.fingerprint = null;
+      if (body.fingerprint !== undefined) {
+        state.fingerprint = body.fingerprint ? parseFingerprint(body.fingerprint) : null;
+        if (body.fingerprint && !state.fingerprint) {
+          sendJson(res, 400, { ok: false, error: 'The code is the 16 hex digits the host shows as Identity.' });
+          return;
+        }
+      }
       if (body.pin !== undefined) {
         const pin = parsePin(body.pin);
         if (pin === null) {
@@ -1047,8 +1179,9 @@ const server = http.createServer(async (req, res) => {
 
 // Input WebSocket at /input, behind the same access rules as every page.
 server.on('upgrade', (req, socket) => {
-  const parsed = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  if (parsed.pathname !== '/input' || !sameOrigin(req) || !allowed(req, parsed)) {
+  socket.on('error', () => socket.destroy());
+  const parsed = parseUrl(req);
+  if (!parsed || !knownHost(req) || parsed.pathname !== '/input' || !sameOrigin(req) || !allowed(req, parsed)) {
     socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
     return;
   }
@@ -1063,6 +1196,7 @@ function main() {
   state.udpPort = options.udpPort;
   state.monitorId = options.monitorId;
   state.pin = options.pin;
+  state.fingerprint = options.fingerprint || null;
   openAccess = options.open;
 
   server.listen(state.bridgePort, () => {

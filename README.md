@@ -11,7 +11,9 @@ hands, the VR keyboard or a Bluetooth keyboard drive the PC.
 
 The headset finds the PC on the network by itself; the first connection asks
 for the six-digit PIN the PC shows, so nobody else on the network can take
-over your mouse and keyboard.
+over your mouse and keyboard. Over the network everything is encrypted (TLS,
+and sealed video and sound), and the headset only talks to the PC it paired
+with: see [docs/SECURITY.md](docs/SECURITY.md).
 
 ## Architecture
 
@@ -85,7 +87,9 @@ Immersive-2/
 │   │   ├── host_discovery.gd# Finds PCs on the LAN (UDP broadcast)
 │   │   ├── screen_panel.gd  # A screen: flat or curved mesh, ray hits, grab
 │   │   ├── laser_drag.gd    # Moving screens / menu / keyboard with a pointer
-│   │   ├── ui_overlay.gd    # VR menu: Connect, Screens, Space, Quality
+│   │   ├── ui_overlay.gd    # VR menu: Connect, Screens, Space, Quality, Input, Room
+│   │   ├── room.gd          # Multiplayer room: join/open, poses, voice, seats
+│   │   ├── participant.gd   # Someone in the room: avatar, voice, their shared screens
 │   │   ├── ui_theme.gd      # Colours and type shared by menu and keyboard
 │   │   ├── world.gd         # Sky, floor and light (night / dusk / void)
 │   │   ├── video_decoder.gd # H.264/HEVC/AV1 via the MediaCodec plugin
@@ -191,6 +195,7 @@ Useful host options:
 | `--max-clients N` | Maximum simultaneous VR clients (default 4). |
 | `--pin NNNNNN` | Pairing PIN headsets must enter. By default one is generated once and kept in the settings folder (`%APPDATA%\Immersive2`, `~/.config/immersive2`). |
 | `--no-pin` | No pairing: any device on the network may connect. |
+| `--allow-plaintext` | Also let headsets on the network connect unencrypted (older versions of the app): their PIN, input and screens then cross the network in the clear. Off by default; this PC and the USB cable are never encrypted. |
 | `--view-only` | Share the screens but ignore mouse and keyboard input from every headset (remote control off). |
 | `--no-ui` | No tray icon and no settings window (servers, scripts, tests). |
 | `--panel-port N` | Port of the settings window on 127.0.0.1 (default 19803; any free one if busy). |
@@ -238,8 +243,11 @@ CI builds publish an `immersive2_client_android` artifact containing a debug-sig
 - The menu opens on **Connect** and lists the PCs running the host on your
   network. Press **Connect** next to yours (or type its address on the keypad).
 - The first time, type the **PIN** the PC shows in its settings window (and in
-  a notification when the headset asks). The headset
-  remembers it, and on the next launch goes straight back to that PC.
+  a notification when the headset asks), if the code under it matches the
+  one the PC shows next to its PIN. The headset remembers both, and on the
+  next launch goes straight back to that PC. If the PC's code ever changes,
+  the headset asks again: type the PIN only if you reinstalled Immersive-2
+  on the PC.
 - Your monitors appear as screens on an arc in front of you. Choose which ones
   on the **Screens** tab; **Arrange around me** and **Bring in front** tidy
   them up, and the system recenter (long press of the Meta/Pico button) brings
@@ -299,7 +307,51 @@ pick one up and it has the pointer again.
 | A / X | Show / hide the VR keyboard |
 | B / Y | Show / hide the menu |
 | Right hand pinch (controllers down) | Pointer click/drag via hand tracking |
+| Pinch on a bar, then turn the hand | Move the screen, menu or keyboard, and turn it |
+| Thumb + middle finger pinch (index open) | Right click; hold and move the hand to scroll |
+| Fingertip on the keyboard, menu or whiteboard | Type, press, draw |
 | Left palm to your face, then pinch | Toggle the menu (its Keyboard button opens the keyboard) |
+
+### Hand tracking on a standalone headset
+
+Put the controllers down (still for 3 s) or switch them off: the bare hand takes
+over. It needs three things, and the runtime is the strict one about all of them:
+
+- `xr/openxr/extensions/hand_tracking = true` in `project.godot`. It is **off by
+  default since Godot 4.4**, and it is what makes Godot request
+  `XR_EXT_hand_tracking` at all.
+- The Android manifest entries, which `addons/im2_decoder/im2_decoder.gd` writes
+  at export time: `handtracking=1`, `controller=1` and `pvr.app.type=vr`, plus
+  `com.picovr.permission.HAND_TRACKING` on PICO (`oculus.software.handtracking`
+  and `com.oculus.permission.HAND_TRACKING` on Quest). `handtracking=1` alone is
+  PICO's "hands only" mode; with `controller=1` it is "controllers and hands",
+  the one that switches as the controllers are put down and picked up. They
+  used to be export options, but Godot removed them in 4.2, so setting them
+  there does nothing.
+- On PICO, Settings → Interaction set to switch automatically between hands and
+  controllers (not "controllers only").
+- No controller in use. PICO has no `XR_META_simultaneous_hands_and_controllers`:
+  it stops feeding joints while a controller is held.
+
+If the hands never appear, read one line from logcat (`adb logcat -s godot`):
+
+```
+[HandInput] OpenXR hand tracking true|false
+[HandInput] left hand joints tracked|none|- (source N)
+```
+
+`false` means the runtime is withholding it (check the manifest above); `none`
+means Godot never registered `/user/hand_tracker/*`, which only happens when the
+extension was not requested at all. `source 0` is `UNKNOWN` and is expected:
+only some runtimes implement `XR_EXT_hand_tracking_data_source` (Quest and
+SteamVR do, PICO 4 does not).
+
+If the joints are tracked but the hands still do not point, a controller is
+holding the pointer: `[HandInput] Controller in use: hands ignored`, and the
+`[VRInput] … controller: … (profile …)` lines say which one and what the
+runtime bound to it. A controller with no profile, or the simple controller
+profile while that hand is tracked (the runtime passing the bare hand off as a
+controller), does not count.
 
 The VR keyboard is a full US layout (Esc, Tab, symbols, arrows, Ctrl, Alt,
 Win); Shift, Ctrl, Alt and Win latch for the next key, and held keys repeat.
@@ -338,6 +390,54 @@ eye buffer. Godot punches a hole where the layer is, so the menu, keyboard and
 pointer still draw in front. Off by default; turn it off again if a runtime
 shows the screens wrong.
 
+### Web rooms: phones, laptops and headsets together
+
+```bash
+node web/room/server.js
+```
+
+Open the address it prints, open a room and send the link: people join from
+Chrome or Safari on a phone or a laptop, or from a headset, and talk on the
+same hilltop floor. Voice, shared screens, a whiteboard, raised hands,
+questions people answer by walking to a side, a focus timer and chat. Nothing
+to install but Node 18. `--tunnel` gives a public address for people elsewhere.
+Everything else: [web/room/README.md](web/room/README.md).
+
+### Multiplayer rooms
+
+Several people, each with their own PC, in one space: you see each other's
+avatars, talk, and can watch each other's screens. Room tab → **Open a room**
+on one headset; it shows a six-digit PIN. The others find the room in their
+Room tab (same network) or type its address, then the PIN. No server is
+involved: the headset that opened the room relays between the others (when it
+leaves, the room closes), and each shared screen comes straight from its PC.
+
+- **Show my screens to the room** shares the screens you have open, as they
+  hang around you; others cannot control your PC. Off by default, never saved.
+  They get a lighter copy (MJPEG, up to 1280 wide, 8 fps) straight from your
+  PC, so your own stream is untouched. Grab a shared screen by its bar to
+  bring it closer (only for you).
+- Your **whiteboard** shows to everyone in the room, stroke by stroke as you
+  draw. Grab someone else's by its bar to move it (only for you).
+- **Permissions** (Room tab): for each person, whether you see their
+  whiteboard and their screens and hear their voice (only for you), and
+  whether they may draw on your whiteboard. Off by default; turn it on and
+  they draw on theirs as on their own.
+- **Microphone** switches your voice off; others hear you from where your
+  avatar sits. The headset asks for microphone permission the first time.
+- Everyone sits in one row, 3.2 m apart; names in the menu have the colour of
+  their avatar. To go over to someone, pinch in the air and pull, or walk with
+  the left stick (the right stick turns); **Back to my seat** returns.
+- Trying it alone: `python3 host/tools/room_sandbox.py` starts "Ben" and
+  "Cleo" on the PC, each with a fake PC of their own: they look at you, wave,
+  share screens and draw on whiteboards; Ben repeats what you say. It prints
+  what to try in the headset, and takes commands while it runs (Cleo leaves
+  and comes back, a wrong room PIN, who watches whose screens and whether it
+  is encrypted). `--install` puts this build's app on the headset plugged in.
+- Over the internet the room and each sharer's PC must be reachable: a VPN
+  such as Tailscale or ZeroTier, or forwarded ports (room UDP 19820, PC TCP
+  19800 + UDP 19801).
+
 ## MVP Roadmap
 
 ### Implemented ✓
@@ -366,6 +466,7 @@ shows the screens wrong.
 - [x] Curved screens (real cylinder geometry, 0–100% in the menu)
 - [x] LAN discovery of hosts, one-press connect, auto-reconnect to the last PC
 - [x] PIN pairing (TOFU per headset; loopback/USB trusted; brute-force lockout)
+- [x] Encrypted link: TLS with the PC's own certificate (pinned by the headset, fingerprint on the PIN prompt), sealed UDP video and sound
 - [x] Screens arranged on an arc; recenter (menu or system recenter); grab with push/pull and resize
 - [x] Workspace kept automatically (monitors and positions, also across quality changes)
 - [x] Surroundings: night / dusk / void landscapes, passthrough
@@ -386,6 +487,8 @@ shows the screens wrong.
 - [x] Passthrough background mode (mixed reality in supported headsets)
 - [x] Audio streaming (WASAPI loopback → UDP → AudioStreamGenerator)
 - [x] Multi-client support (up to 4 simultaneous VR headsets, `--max-clients N`)
+- [x] Multiplayer rooms: avatars, voice, watching each other's shared screens (no server)
+- [x] Web rooms: phones, laptops and headsets in one room (`web/room/`)
 - [x] H.264 hardware decode on Android (MediaCodec path via Godot GPU Shader YUV→RGBA conversion)
 - [x] IDD virtual display driver (Auto-creates self-signed certificates, no test-signing or WHQL required)
 

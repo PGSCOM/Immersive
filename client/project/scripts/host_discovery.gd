@@ -16,6 +16,8 @@ const REQUEST_MAGIC := 0x3F324D49  # "IM2?"
 const REPLY_MAGIC := 0x21324D49    # "IM2!"
 const FLAG_PIN := 0x01
 const FLAG_VIEW_ONLY := 0x02
+## A room of web/room/server.js (WebLink), not one a headset opened.
+const FLAG_WEB := 0x04
 const PROBE_INTERVAL_MS := 2000
 ## A host that stops answering drops off the list after this long.
 const FORGET_AFTER_MS := 7000
@@ -116,6 +118,7 @@ func _on_reply(pkt: PackedByteArray, ip: String, now: int) -> bool:
 		"monitors": pkt[7],
 		"pin_required": (pkt[8] & FLAG_PIN) != 0,
 		"view_only": (pkt[8] & FLAG_VIEW_ONLY) != 0,
+		"web": (pkt[8] & FLAG_WEB) != 0,
 		"name": pkt.slice(9, 73).get_string_from_utf8(),
 		"seen_ms": now,
 	}

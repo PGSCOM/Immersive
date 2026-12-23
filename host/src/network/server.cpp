@@ -4,6 +4,7 @@
 /// and UDP channel for video streaming.
 
 #include "network/server.h"
+#include "network/tls.h"
 
 #include <algorithm>
 #include <array>
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <chrono>
 #include <deque>
+#include <map>
 #include <limits>
 #include <cstddef>
 #include <string>
@@ -74,7 +76,17 @@ struct ClientState {
     /// TCP media: frames sent and not yet acknowledged, per monitor.
     std::unordered_map<uint8_t, std::deque<uint32_t>> tcp_unacked;
     bool                authed = false;     ///< HELLO accepted (PIN checked); nothing else is served before
+    /// TLS on the control socket (a client off this PC), and the key of its
+    /// UDP video and audio (MEDIA_KEY); both null for a plain connection.
+    std::shared_ptr<tls::Session>     tls;
+    std::shared_ptr<tls::MediaCipher> cipher;
+    /// HELLO_FLAG_WATCH: only gets the frames of the client that set the
+    /// watch code (watch_owner_); sends nothing the host acts on but
+    /// LATENCY_PROBE and PING (not even REQUEST_KEYFRAME: the owner's
+    /// headset asks for those, and a lost frame waits for the next one).
+    bool                watcher = false;
     std::string         name;
+    std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
     struct FlowState {
         uint32_t first_frame = 0;  ///< this stream's first frame; older ACKs are the last stream's
         uint32_t last_sent = 0;
@@ -124,6 +136,9 @@ public:
     /// is dropped, and at most kMaxPending such sockets exist on top of
     /// --max-clients, so idle connections can't starve the real headset.
     static constexpr int      kHelloTimeoutS = 5;
+    /// The same for the whole of it: a byte now and then restarts the socket's
+    /// own timeout. Leaves room for the TLS handshake and the wrong-PIN delay.
+    static constexpr std::chrono::seconds kPairingTimeout{15};
     static constexpr uint32_t kMaxPending = 8;
 
     bool start(const ServerConfig& config) override {
@@ -313,8 +328,8 @@ public:
 
         std::lock_guard<std::mutex> lock(clients_mutex_);
         for (auto& [id, client] : clients_) {
-            if (client_id ? id != client_id : !client.authed) continue;
-            if (!send_tcp(client.tcp_socket, msg.data(), msg.size()))
+            if (client_id ? id != client_id : !client.authed || client.watcher) continue;
+            if (!write_client(client, msg.data(), msg.size()))
                 shutdown(client.tcp_socket, SHUTDOWN_BOTH);
         }
     }
@@ -337,10 +352,47 @@ public:
                     it->second.rate.last_ack = std::chrono::steady_clock::now();
             }
         }
-        send_control_message(client_id,
-                             protocol::MessageType::STREAM_START,
-                             &info,
-                             sizeof(info));
+        send_control_message(client_id, protocol::MessageType::STREAM_START, &info, sizeof(info));
+    }
+
+    void send_watch_start(uint32_t owner, const protocol::StreamStart& info) override {
+        std::vector<uint32_t> to;
+        {
+            std::lock_guard<std::mutex> lock(clients_mutex_);
+            stream_starts_[{owner, info.monitor_id}] = info;  // for watchers joining later
+            if (owner == watch_owner_) append_watchers_locked(to);
+        }
+        for (uint32_t id : to)
+            send_control_message(id, protocol::MessageType::STREAM_START, &info, sizeof(info));
+    }
+
+    /// Every frame of the owner's capture loop asks: no lock (atomics).
+    bool has_watchers(uint32_t owner) const override {
+        return owner != 0 && owner == watch_owner_.load() && watcher_count_.load() > 0;
+    }
+
+    void send_watch_packet(uint32_t owner, uint8_t monitor_id, uint32_t frame_number,
+                           const uint8_t* data, uint32_t size) override {
+        std::vector<UdpDest> dests;
+        {
+            std::lock_guard<std::mutex> lock(clients_mutex_);
+            if (owner != watch_owner_) return;
+            for (const auto& [id, c] : clients_)
+                if (c.watcher && c.udp_addr_set) dests.push_back({c.udp_addr, c.cipher});
+        }
+        send_udp_frame(dests, monitor_id, frame_number, data, size);
+    }
+
+    void send_stream_stop(uint32_t client_id, uint8_t monitor_id) override {
+        std::vector<uint32_t> to{client_id};
+        {
+            std::lock_guard<std::mutex> lock(clients_mutex_);
+            stream_starts_.erase({client_id, monitor_id});
+            if (client_id == watch_owner_) append_watchers_locked(to);
+        }
+        const protocol::StreamStop msg{monitor_id};
+        for (uint32_t id : to)
+            send_control_message(id, protocol::MessageType::STREAM_STOP, &msg, sizeof(msg));
     }
 
     void send_video_packet(uint32_t client_id,
@@ -352,66 +404,41 @@ public:
         // does not. One 1080p frame is ~100-200 chunks, so holding
         // clients_mutex_ across the whole burst serialised every monitor's
         // worker (and the ACK handler) behind one stream. Take the lock only
-        // long enough to copy the destination out.
-        struct sockaddr_in dest;
+        // long enough to copy the destination out (none when the video goes
+        // in-band on TCP).
+        std::vector<UdpDest> dests;
         {
             std::lock_guard<std::mutex> lock(clients_mutex_);
             auto it = clients_.find(client_id);
-            if (it == clients_.end() || !it->second.udp_addr_set) return;
-            dest = it->second.udp_addr;
-
-            auto& flow = it->second.flow_state[monitor_id];
-            if (frame_number == 0 || (flow.ack_seen && frame_number < flow.last_ack)) {
-                flow.ack_seen = false;
-                flow.last_ack = frame_number;
-            }
-            // A client falling behind is never a reason to stop sending:
-            // catching up needs the newest frames, and refusing them froze the
-            // stream for good (the client could never ACK again). The rate
-            // control sends less instead.
-            const auto now = std::chrono::steady_clock::now();
-            flow.last_sent = frame_number;
-            flow.sent_at[frame_number % flow.sent_at.size()] = now;
-            rate_on_sent(it->second, now);
-
-            if (it->second.tcp_media) {
-                // TCP never loses a frame, it queues it (in adb, the kernels,
-                // the headset), and a queue is latency. The client ACKs each
-                // frame as it reads it: once the oldest unacknowledged one has
-                // waited kMaxTcpQueue, drop whole frames until it catches up.
-                // It sees the gap in frame numbers and asks for a keyframe.
-                // By age, not count: 4 frames (66 ms at 60 fps) already
-                // tripped at stream start, and a sharp IDR (up to 1 MB, ~40 ms
-                // on the cable) must not make the frames behind it a gap and
-                // so another IDR. (A client that never ACKs, or has not yet on
-                // this stream, is not limited.)
-                constexpr auto kMaxTcpQueue = std::chrono::milliseconds(150);
-                auto& flow = it->second.flow_state[monitor_id];
-                auto& unacked = it->second.tcp_unacked[monitor_id];
-                if (!flow.ack_seen) unacked.clear();
-                while (!unacked.empty() && unacked.front() <= flow.last_ack) unacked.pop_front();
-                if (!unacked.empty() &&
-                    now - flow.sent_at[unacked.front() % flow.sent_at.size()] > kMaxTcpQueue) {
-                    if (now - flow.last_log > std::chrono::seconds(2)) {
-                        std::cout << "[Server] Client " << client_id << " monitor "
-                                  << static_cast<int>(monitor_id) << ": " << unacked.size()
-                                  << " frames unacknowledged on TCP for over "
-                                  << kMaxTcpQueue.count() << " ms, dropping frames\n";
-                        flow.last_log = now;
-                    }
-                    return;
-                }
-                // ponytail: the whole frame is written under clients_mutex_,
-                // serialising every monitor (they share this one socket anyway).
-                // SO_SNDTIMEO bounds the hold; a per-client send lock if it shows.
-                protocol::VideoFrameHeader vfh{monitor_id, frame_number};
-                send_media_locked(it->second, protocol::MessageType::VIDEO_FRAME,
-                                  &vfh, sizeof(vfh), data, size);
-                unacked.push_back(frame_number);
-                return;
-            }
+            if (it != clients_.end() && it->second.udp_addr_set &&
+                send_to_client_locked(it->second, monitor_id, frame_number, data, size))
+                dests.push_back({it->second.udp_addr, it->second.cipher});
         }
+        send_udp_frame(dests, monitor_id, frame_number, data, size);
+    }
 
+    /// Where a UDP datagram goes, sealed with that client's key if it has one.
+    struct UdpDest {
+        struct sockaddr_in addr;
+        std::shared_ptr<tls::MediaCipher> cipher;
+    };
+
+    /// One datagram to `dest`: as it is, or sealed (tls::MediaCipher).
+    void send_datagram(const UdpDest& dest, const uint8_t* data, size_t len) {
+        if (dest.cipher) {
+            thread_local std::vector<uint8_t> sealed;
+            sealed.resize(len + tls::MediaCipher::kOverhead);
+            len = dest.cipher->seal(data, len, sealed.data());
+            data = sealed.data();
+        }
+        sendto(udp_socket_, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
+               reinterpret_cast<const struct sockaddr*>(&dest.addr), sizeof(dest.addr));
+    }
+
+    /// One frame as UDP chunks plus their FEC parity, to each of `dests`.
+    void send_udp_frame(const std::vector<UdpDest>& dests, uint8_t monitor_id,
+                        uint32_t frame_number, const uint8_t* data, uint32_t size) {
+        if (dests.empty()) return;
         const uint16_t chunk_count = protocol::compute_chunk_count(size);
 
         // FEC (protocol.h, VideoParityHeader): Wi-Fi drops packets here and
@@ -440,9 +467,7 @@ public:
         vph.chunk_count  = chunk_count;
 
         auto send_packet = [&](size_t len) {
-            sendto(udp_socket_, reinterpret_cast<const char*>(packet.data()),
-                   static_cast<int>(len), 0, reinterpret_cast<struct sockaddr*>(&dest),
-                   sizeof(dest));
+            for (const auto& dest : dests) send_datagram(dest, packet.data(), len);
         };
 
         for (uint16_t i = 0; i < chunk_count; ++i) {
@@ -474,6 +499,67 @@ public:
         }
     }
 
+    /// The flow bookkeeping of one frame for its client and, in TCP media
+    /// mode, the frame itself (or nothing, if its queue is too old). Returns
+    /// whether the frame still has to go out to it over UDP. Caller holds
+    /// clients_mutex_.
+    bool send_to_client_locked(ClientState& client, uint8_t monitor_id, uint32_t frame_number,
+                               const uint8_t* data, uint32_t size) {
+        auto& flow = client.flow_state[monitor_id];
+        if (frame_number == 0 || (flow.ack_seen && frame_number < flow.last_ack)) {
+            flow.ack_seen = false;
+            flow.last_ack = frame_number;
+        }
+        // A client falling behind is never a reason to stop sending:
+        // catching up needs the newest frames, and refusing them froze the
+        // stream for good (the client could never ACK again). The rate
+        // control sends less instead.
+        const auto now = std::chrono::steady_clock::now();
+        flow.last_sent = frame_number;
+        flow.sent_at[frame_number % flow.sent_at.size()] = now;
+        rate_on_sent(client, now);
+        if (!client.tcp_media) return true;
+
+        // TCP never loses a frame, it queues it (in adb, the kernels, the
+        // headset), and a queue is latency. The client ACKs each frame as it
+        // reads it: once the oldest unacknowledged one has waited
+        // kMaxTcpQueue, drop whole frames until it catches up. It sees the
+        // gap in frame numbers and asks for a keyframe. By age, not count: 4
+        // frames (66 ms at 60 fps) already tripped at stream start, and a
+        // sharp IDR (up to 1 MB, ~40 ms on the cable) must not make the
+        // frames behind it a gap and so another IDR. (A client that never
+        // ACKs, or has not yet on this stream, is not limited.)
+        constexpr auto kMaxTcpQueue = std::chrono::milliseconds(150);
+        auto& unacked = client.tcp_unacked[monitor_id];
+        if (!flow.ack_seen) unacked.clear();
+        while (!unacked.empty() && unacked.front() <= flow.last_ack) unacked.pop_front();
+        if (!unacked.empty() &&
+            now - flow.sent_at[unacked.front() % flow.sent_at.size()] > kMaxTcpQueue) {
+            if (now - flow.last_log > std::chrono::seconds(2)) {
+                std::cout << "[Server] Client " << client.id << " monitor "
+                          << static_cast<int>(monitor_id) << ": " << unacked.size()
+                          << " frames unacknowledged on TCP for over "
+                          << kMaxTcpQueue.count() << " ms, dropping frames\n";
+                flow.last_log = now;
+            }
+            return false;
+        }
+        // ponytail: the whole frame is written under clients_mutex_,
+        // serialising every monitor (they share this one socket anyway).
+        // SO_SNDTIMEO bounds the hold; a per-client send lock if it shows.
+        protocol::VideoFrameHeader vfh{monitor_id, frame_number};
+        send_media_locked(client, protocol::MessageType::VIDEO_FRAME,
+                          &vfh, sizeof(vfh), data, size);
+        unacked.push_back(frame_number);
+        return false;
+    }
+
+    /// Caller holds clients_mutex_: append the ids of every watcher.
+    void append_watchers_locked(std::vector<uint32_t>& ids) const {
+        for (const auto& [id, c] : clients_)
+            if (c.watcher) ids.push_back(id);
+    }
+
     bool send_control_message(uint32_t client_id,
                               protocol::MessageType type,
                               const void* payload,
@@ -491,10 +577,12 @@ public:
         protocol::ControlHeader header;
         header.type = static_cast<uint8_t>(type);
         header.length = static_cast<uint32_t>(payload_size);
+        // One write: over TLS, one record per message instead of two.
+        std::vector<uint8_t> msg(sizeof(header) + (payload ? payload_size : 0));
+        std::memcpy(msg.data(), &header, sizeof(header));
+        if (payload && payload_size) std::memcpy(msg.data() + sizeof(header), payload, payload_size);
 
-        if (!send_tcp(it->second.tcp_socket, &header, sizeof(header)) ||
-            (payload_size > 0 && payload &&
-             !send_tcp(it->second.tcp_socket, payload, payload_size))) {
+        if (!write_client(it->second, msg.data(), msg.size())) {
             // A timed-out (SO_SNDTIMEO) write can stop mid-message; anything
             // sent after it would be parsed out of frame. Drop the connection
             // like send_media_locked does; the handler thread cleans it up.
@@ -510,21 +598,18 @@ public:
         if (!data || size == 0) return;
         std::lock_guard<std::mutex> lock(clients_mutex_);
         for (auto& [id, client] : clients_) {
-            if (!client.authed) continue;  // no audio before the PIN is checked
+            // No audio before the PIN is checked, nor to watchers: theirs is
+            // another PC's sound, and this would land in their own PC's.
+            if (!client.authed || client.watcher) continue;
             if (client.tcp_media) {
                 send_media_locked(client, protocol::MessageType::AUDIO_DATA,
                                   nullptr, 0, data, size);
                 continue;
             }
             if (!client.udp_addr_set) continue;
-            auto dest = client.udp_addr;
-            dest.sin_port = htons(port);
-            sendto(udp_socket_,
-                   reinterpret_cast<const char*>(data),
-                   static_cast<int>(size),
-                   0,
-                   reinterpret_cast<struct sockaddr*>(&dest),
-                   sizeof(dest));
+            UdpDest dest{client.udp_addr, client.cipher};
+            dest.addr.sin_port = htons(port);
+            send_datagram(dest, data, size);
         }
     }
 
@@ -585,8 +670,8 @@ public:
             if (!client.authed) continue;
             protocol::ControlHeader header{static_cast<uint8_t>(protocol::MessageType::HELLO_ACK),
                                            static_cast<uint32_t>(sizeof(ack))};
-            if (!send_tcp(client.tcp_socket, &header, sizeof(header)) ||
-                !send_tcp(client.tcp_socket, &ack, sizeof(ack)))
+            if (!write_client(client, &header, sizeof(header)) ||
+                !write_client(client, &ack, sizeof(ack)))
                 shutdown(client.tcp_socket, SHUTDOWN_BOTH);
         }
     }
@@ -598,7 +683,7 @@ public:
             if (!c.authed) continue;
             char ip[INET_ADDRSTRLEN] = {};
             inet_ntop(AF_INET, &c.udp_addr.sin_addr, ip, sizeof(ip));
-            out.push_back({id, c.name, ip, c.tcp_media});
+            out.push_back({id, c.name, ip, c.tcp_media, c.watcher});
         }
         std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
         return out;
@@ -648,6 +733,13 @@ private:
             int ready = select(static_cast<int>(tcp_socket_) + 1,
                                &readable, nullptr, nullptr, &tv);
             if (!running_) break;
+            // Connections that never paired make room.
+            {
+                const auto now = std::chrono::steady_clock::now();
+                std::lock_guard<std::mutex> lock(clients_mutex_);
+                for (auto& [id, c] : clients_)
+                    if (!c.authed && now - c.since > kPairingTimeout) shutdown(c.tcp_socket, SHUTDOWN_BOTH);
+            }
             if (ready == 0) continue;           // nothing pending, re-check running_
             if (ready < 0) {
                 std::cerr << "[Server] Accept wait failed\n";
@@ -682,7 +774,7 @@ private:
                               << ": client limit (" << config_.max_clients
                               << ") reached\n";
                     // Say why, so the headset shows it instead of retrying blind.
-                    send_reject(client_sock, protocol::REJECT_SERVER_FULL);
+                    send_reject(client_sock, nullptr, protocol::REJECT_SERVER_FULL);
                     closesocket(client_sock);
                     continue;
                 }
@@ -707,6 +799,10 @@ private:
             suppress_sigpipe(client_sock);
             enable_keepalive(client_sock);
             set_recv_timeout(client_sock, kHelloTimeoutS);  // cleared once HELLO passes
+            // A client that stops reading must not wedge the sender (and
+            // clients_mutex_, so everyone) forever: a timed-out send drops
+            // the connection instead.
+            set_send_timeout(client_sock, 3);
             uint32_t client_id = next_client_id_++;
 
             {
@@ -739,6 +835,7 @@ private:
         SocketType sock;
         struct in_addr peer;
         bool authed = false;
+        bool watcher = false;
         bool rejected = false;
         {
             std::lock_guard<std::mutex> lock(clients_mutex_);
@@ -747,10 +844,40 @@ private:
             sock = it->second.tcp_socket;
             peer = it->second.udp_addr.sin_addr;
         }
+        // From this PC (127/8, the USB cable's `adb reverse` too) nothing
+        // crosses a network: plain TCP is fine there.
+        const bool local = (ntohl(peer.s_addr) >> 24) == 127;
 
-        while (running_) {
+        // A TLS ClientHello starts with a handshake record (0x16); a plain
+        // client's first byte is HELLO (0x01).
+        std::shared_ptr<tls::Session> tls;
+        bool ok = true;
+        {
+            char first = 0;
+            if (recv(sock, &first, 1, MSG_PEEK) == 1 && static_cast<uint8_t>(first) == 0x16) {
+                std::string error;
+                if (config_.identity)
+                    tls = tls::Session::accept(*config_.identity, static_cast<std::uintptr_t>(sock),
+                                               kHelloTimeoutS, &error);
+                else
+                    error = "this host has no TLS identity";
+                if (tls) {
+                    std::lock_guard<std::mutex> lock(clients_mutex_);
+                    auto it = clients_.find(client_id);
+                    if (it != clients_.end()) {
+                        it->second.tls = tls;
+                        it->second.cipher = std::make_shared<tls::MediaCipher>();
+                    }
+                } else {
+                    std::cerr << "[Server] Client " << client_id << " TLS handshake failed: " << error << "\n";
+                    ok = false;
+                }
+            }
+        }
+
+        while (ok && running_) {
             protocol::ControlHeader header;
-            if (!recv_exact(sock, &header, sizeof(header))) break;
+            if (!read_exact(sock, tls.get(), &header, sizeof(header))) break;
 
             if (header.length > kMaxControlPayload) {
                 std::cerr << "[Server] Client " << client_id
@@ -762,7 +889,7 @@ private:
             // Read payload
             std::vector<uint8_t> payload(header.length);
             if (header.length > 0) {
-                if (!recv_exact(sock, payload.data(), header.length)) break;
+                if (!read_exact(sock, tls.get(), payload.data(), header.length)) break;
             }
 
             // Dispatch by message type
@@ -775,6 +902,8 @@ private:
                 break;
             }
             if (authed && msg_type == protocol::MessageType::HELLO) continue;
+            if (watcher && msg_type != protocol::MessageType::LATENCY_PROBE &&
+                msg_type != protocol::MessageType::PING) continue;  // a watcher only watches
             switch (msg_type) {
             case protocol::MessageType::HELLO: {
                 // Clients older than the flags byte send one byte less.
@@ -786,12 +915,36 @@ private:
                     std::cout << "[Server] Client " << client_id << " says hello: "
                               << std::string(hello.client_name,
                                              strnlen(hello.client_name, sizeof(hello.client_name)))
-                              << (tcp_media ? " (video/audio over TCP)" : "") << "\n";
+                              << (tcp_media ? " (video/audio over TCP)" : "")
+                              << (tls ? " (encrypted)" : "") << "\n";
+
+                    // Off this PC, the PIN, the input and the screens only
+                    // go encrypted (unless --allow-plaintext, for old headsets).
+                    if (!tls && !local && !config_.allow_plaintext) {
+                        std::cerr << "[Server] Client " << client_id
+                                  << " refused: not encrypted (an old version of the app?)\n";
+                        send_reject(sock, nullptr, protocol::REJECT_ENCRYPTION_REQUIRED);
+                        rejected = true;
+                        break;
+                    }
+                    // Who we are, before the PIN: the headset pins it, and
+                    // shows its fingerprint next to the PIN prompt.
+                    if (config_.identity && (tls || (hello.flags & protocol::HELLO_FLAG_IDENTITY))) {
+                        const std::string& pem = config_.identity->cert_pem();
+                        send_control_message(client_id, protocol::MessageType::IDENTITY, pem.data(), pem.size());
+                    }
 
                     bool kicked;  // disconnected from the panel: ask for the PIN once
                     {
                         std::lock_guard<std::mutex> lock(auth_mutex_);
                         kicked = kicked_.erase(peer.s_addr) > 0;
+                    }
+                    if (hello.flags & protocol::HELLO_FLAG_WATCH) {
+                        watcher = !kicked && accept_watcher(client_id, sock, tls.get(), peer, hello);
+                        if (kicked) send_reject(sock, tls.get(), protocol::REJECT_PIN_REQUIRED);
+                        authed = watcher;
+                        rejected = !watcher;
+                        break;
                     }
                     const uint8_t reject = kicked ? protocol::REJECT_PIN_REQUIRED
                                                   : check_pin(peer, hello.pin);
@@ -802,7 +955,7 @@ private:
                                       : reject == protocol::REJECT_WRONG_PIN ? "wrong PIN"
                                       : "too many wrong PINs, locked out for a minute")
                                   << " (the PIN is shown in this window)\n";
-                        send_reject(sock, reject);
+                        send_reject(sock, tls.get(), reject);
                         if (reject != protocol::REJECT_LOCKED_OUT && !kicked && on_pin_requested_)
                             on_pin_requested_(inet_ntoa(peer));
                         rejected = true;
@@ -810,13 +963,13 @@ private:
                     }
                     {
                         std::lock_guard<std::mutex> lock(clients_mutex_);
-                        uint32_t paired = 0;
-                        for (const auto& [id, c] : clients_) paired += c.authed ? 1 : 0;
+                        uint32_t paired = 0;  // watchers come on top
+                        for (const auto& [id, c] : clients_) paired += c.authed && !c.watcher ? 1 : 0;
                         if (paired >= config_.max_clients) {
                             std::cerr << "[Server] Client " << client_id
                                       << " refused: client limit (" << config_.max_clients
                                       << ") reached\n";
-                            send_reject(sock, protocol::REJECT_SERVER_FULL);
+                            send_reject(sock, tls.get(), protocol::REJECT_SERVER_FULL);
                             rejected = true;
                             break;
                         }
@@ -829,11 +982,8 @@ private:
                     }
                     authed = true;
                     set_recv_timeout(sock, 0);  // paired: idle is fine now (keepalive covers dead peers)
+                    if (tls) tls->set_timeout(0);
                     if (tcp_media) {
-                        // A client that stops reading must not wedge the
-                        // sender (and clients_mutex_) forever: a timed-out
-                        // send drops the connection instead.
-                        set_send_timeout(sock, 3);
                         // Each frame goes out at once (no Nagle wait for its
                         // tail), into a bounded kernel queue.
                         int on = 1, sndbuf = 1 << 20;
@@ -852,6 +1002,7 @@ private:
                         }
                     }
 
+                    if (tls && !tcp_media) send_media_key(client_id);
                     const protocol::HelloAck ack = make_ack();
                     send_control_message(client_id, protocol::MessageType::HELLO_ACK, &ack, sizeof(ack));
                     // Monitor list and audio announcement follow the ACK.
@@ -963,8 +1114,8 @@ private:
                                 flow.last_log = now;
                             }
                         }
-                        flow.last_ack = flow.ack_seen ? std::max(flow.last_ack, ack.frame_number)
-                                                      : ack.frame_number;
+                        const uint32_t acked = ack.frame_number;  // a copy: the field is unaligned
+                        flow.last_ack = flow.ack_seen ? std::max(flow.last_ack, acked) : acked;
                         flow.ack_seen = true;
                         flow.last_ack_time = rate.last_ack = now;
                     }
@@ -992,6 +1143,14 @@ private:
             case protocol::MessageType::VIRTUAL_DISPLAY_REMOVE: {
                 if (payload.size() >= sizeof(protocol::VirtualDisplayRemove) && on_vdisplay_remove_) {
                     on_vdisplay_remove_(client_id, payload[0]);
+                }
+                break;
+            }
+            case protocol::MessageType::WATCH_CODE: {
+                if (payload.size() >= sizeof(protocol::WatchCode)) {
+                    protocol::WatchCode wc;
+                    std::memcpy(&wc, payload.data(), sizeof(wc));
+                    set_watch_code(client_id, wc.code);
                 }
                 break;
             }
@@ -1035,13 +1194,33 @@ private:
             if (rejected) break;
         }
 
+        // Refused: closing with something of theirs unread (a headset sends its
+        // STREAM_CONFIG right behind the HELLO) resets the connection, and
+        // Windows then throws away our answer before they read it. So say we
+        // are done, and read until they are too, for a second at most.
+        if (rejected) {
+            shutdown(sock, 1);  // SHUT_WR / SD_SEND
+            set_recv_timeout(sock, 1);
+            char rest[1024];
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            while (std::chrono::steady_clock::now() < until && ::recv(sock, rest, sizeof(rest), 0) > 0) {}
+        }
+
         // Client disconnected
         {
             std::lock_guard<std::mutex> lock(clients_mutex_);
             auto it = clients_.find(client_id);
             if (it != clients_.end()) {
+                if (it->second.watcher) --watcher_count_;
                 closesocket(it->second.tcp_socket);
                 clients_.erase(it);
+            }
+            for (auto s = stream_starts_.begin(); s != stream_starts_.end();)
+                s = s->first.first == client_id ? stream_starts_.erase(s) : std::next(s);
+            if (client_id == watch_owner_) {
+                std::cout << "[Server] Client " << client_id << " left: its watchers go too\n";
+                drop_watchers_locked();
+                watch_code_ = watch_owner_ = 0;
             }
         }
 
@@ -1096,7 +1275,14 @@ private:
     uint8_t check_pin(struct in_addr peer, uint32_t pin) {
         const uint32_t want = pin_;
         if (want == 0 || peer.s_addr == htonl(INADDR_LOOPBACK)) return 0;
+        return check_code(peer, pin, want);
+    }
+
+    /// check_pin() without the exceptions: `pin` must be `want`, from any
+    /// address, with the same cost and lock-out for wrong ones.
+    uint8_t check_code(struct in_addr peer, uint32_t pin, uint32_t want) {
         const auto now = std::chrono::steady_clock::now();
+        auto delay = std::chrono::milliseconds(500);
         {
             std::lock_guard<std::mutex> lock(auth_mutex_);
             auto& st = auth_failures_[peer.s_addr];
@@ -1107,8 +1293,24 @@ private:
                 st.failures = 0;
                 st.locked_until = now + std::chrono::seconds(60);
             }
+            // Many addresses guessing at once (one per address stays under
+            // the lockout): past kGlobalFailures in a minute, every wrong
+            // code is slow. Slow, not locked: a lockout for everyone would
+            // let anyone keep the real headset out.
+            while (!recent_failures_.empty() && now - recent_failures_.front() > std::chrono::seconds(60))
+                recent_failures_.pop_front();
+            if (recent_failures_.size() < 4 * kGlobalFailures) recent_failures_.push_back(now);
+            if (recent_failures_.size() >= kGlobalFailures) {
+                delay = std::chrono::seconds(5);
+                if (now >= next_guess_warning_) {
+                    next_guess_warning_ = now + std::chrono::minutes(10);
+                    std::cerr << "[Server] Over " << kGlobalFailures
+                              << " wrong PINs in a minute from this network: someone may be guessing it."
+                                 " Each wrong one now takes 5 s. Make a new PIN in the settings if in doubt\n";
+                }
+            }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::this_thread::sleep_for(delay);
         return protocol::REJECT_WRONG_PIN;
     }
 
@@ -1119,16 +1321,104 @@ private:
         ack.monitor_count = monitor_count_;
         ack.flags = host_flags_;
         std::strncpy(ack.host_name, host_name_.c_str(), sizeof(ack.host_name) - 1);
+        inet_pton(AF_INET, primary_ipv4().c_str(), &ack.lan_ipv4);  // stays 0 when unknown
         return ack;
     }
 
-    /// Write one HELLO_REJECT straight to a socket (no client entry needed).
-    static void send_reject(SocketType sock, uint8_t reason) {
+    /// HELLO_FLAG_WATCH: let the headset in if it shows the current watch
+    /// code, then announce the owner's watch streams to it (their next frame
+    /// comes with the owner's next one, within a second even on a still
+    /// screen). False when refused (it was told).
+    bool accept_watcher(uint32_t client_id, SocketType sock, tls::Session* tls, struct in_addr peer,
+                        const protocol::Hello& hello) {
+        uint32_t want;
+        {
+            std::lock_guard<std::mutex> lock(clients_mutex_);
+            want = watch_code_;
+        }
+        uint8_t reject = want ? check_code(peer, hello.pin, want) : protocol::REJECT_PIN_REQUIRED;
+        std::vector<protocol::StreamStart> starts;
+        uint32_t owner = 0;
+        if (!reject) {
+            std::lock_guard<std::mutex> lock(clients_mutex_);
+            auto it = clients_.find(client_id);
+            if (it == clients_.end() || watch_code_ != hello.pin) {
+                reject = protocol::REJECT_WRONG_PIN;  // the code changed meanwhile
+            } else {
+                it->second.authed = it->second.watcher = true;
+                ++watcher_count_;
+                it->second.name.assign(hello.client_name,
+                                       strnlen(hello.client_name, sizeof(hello.client_name)));
+                it->second.udp_addr.sin_port = htons(hello.udp_port ? hello.udp_port : config_.udp_port);
+                owner = watch_owner_;
+                for (const auto& [key, s] : stream_starts_)
+                    if (key.first == owner) starts.push_back(s);
+            }
+        }
+        if (reject) {
+            std::cerr << "[Server] Client " << client_id << " refused: "
+                      << (!want ? "it asked to watch, but nobody shares this PC's screens"
+                          : reject == protocol::REJECT_LOCKED_OUT ? "too many wrong watch codes"
+                          : "wrong watch code") << "\n";
+            send_reject(sock, tls, reject);
+            return false;
+        }
+        set_recv_timeout(sock, 0);
+        if (tls) {
+            tls->set_timeout(0);
+            send_media_key(client_id);
+        }
+        protocol::HelloAck ack = make_ack();
+        ack.flags |= protocol::HOST_FLAG_VIEW_ONLY;
+        send_control_message(client_id, protocol::MessageType::HELLO_ACK, &ack, sizeof(ack));
+        for (const auto& s : starts)
+            send_control_message(client_id, protocol::MessageType::STREAM_START, &s, sizeof(s));
+        std::cout << "[Server] Client " << client_id << " watches client " << owner
+                  << "'s screens (" << starts.size() << " streaming)\n";
+        return true;
+    }
+
+    /// WATCH_CODE from `owner`: headsets showing `code` may watch its screens
+    /// (0: nobody). Another code drops the watchers of the old one; only the
+    /// client that set a code can take it back.
+    void set_watch_code(uint32_t owner, uint32_t code) {
+        std::lock_guard<std::mutex> lock(clients_mutex_);
+        if (code == 0 ? owner != watch_owner_ : code == watch_code_ && owner == watch_owner_) return;
+        drop_watchers_locked();
+        watch_code_ = code;
+        watch_owner_ = code ? owner : 0;
+        std::cout << "[Server] Client " << owner << (code ? " shares its screens with its room\n"
+                                                           : " stopped sharing its screens\n");
+    }
+
+    /// Caller holds clients_mutex_. Their handler threads clean up.
+    void drop_watchers_locked() {
+        for (auto& [id, c] : clients_)
+            if (c.watcher) shutdown(c.tcp_socket, SHUTDOWN_BOTH);
+    }
+
+    /// Write one HELLO_REJECT straight to a socket, or its TLS session (no
+    /// client entry needed).
+    static void send_reject(SocketType sock, tls::Session* tls, uint8_t reason) {
         protocol::ControlHeader header{static_cast<uint8_t>(protocol::MessageType::HELLO_REJECT), 1};
         uint8_t msg[sizeof(header) + 1];
         std::memcpy(msg, &header, sizeof(header));
         msg[sizeof(header)] = reason;
-        send_tcp(sock, msg, sizeof(msg));
+        if (tls) tls->write(msg, sizeof(msg));
+        else send_tcp(sock, msg, sizeof(msg));
+    }
+
+    /// MEDIA_KEY: the key this client's UDP video and audio are sealed with.
+    void send_media_key(uint32_t client_id) {
+        std::shared_ptr<tls::MediaCipher> cipher;
+        {
+            std::lock_guard<std::mutex> lock(clients_mutex_);
+            auto it = clients_.find(client_id);
+            if (it != clients_.end()) cipher = it->second.cipher;
+        }
+        if (cipher)
+            send_control_message(client_id, protocol::MessageType::MEDIA_KEY, cipher->key(),
+                                 tls::MediaCipher::kKeySize);
     }
 
     /// Answer LAN discovery broadcasts until stop(). Polls like the accept
@@ -1162,6 +1452,25 @@ private:
             sendto(discovery_socket_, reinterpret_cast<const char*>(&reply), sizeof(reply), 0,
                    reinterpret_cast<struct sockaddr*>(&from), from_len);
         }
+    }
+
+    /// Receive exactly `size` bytes from a client: through its TLS session,
+    /// or straight from the socket. False on error or disconnect.
+    static bool read_exact(SocketType sock, tls::Session* tls, void* buf, size_t size) {
+        if (!tls) return recv_exact(sock, buf, size);
+        char* ptr = reinterpret_cast<char*>(buf);
+        while (size > 0) {
+            const int n = tls->read(ptr, size);
+            if (n <= 0) return false;
+            ptr += n;
+            size -= static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    /// Write to a client: through its TLS session, or straight to the socket.
+    static bool write_client(ClientState& client, const void* data, size_t size) {
+        return client.tls ? client.tls->write(data, size) : send_tcp(client.tcp_socket, data, size);
     }
 
     /// Receive exactly `size` bytes from a TCP socket.
@@ -1202,9 +1511,9 @@ private:
         protocol::ControlHeader header;
         header.type   = static_cast<uint8_t>(type);
         header.length = static_cast<uint32_t>(prefix_size + size);
-        if (!send_tcp(client.tcp_socket, &header, sizeof(header)) ||
-            (prefix_size && !send_tcp(client.tcp_socket, prefix, prefix_size)) ||
-            !send_tcp(client.tcp_socket, data, size)) {
+        if (!write_client(client, &header, sizeof(header)) ||
+            (prefix_size && !write_client(client, prefix, prefix_size)) ||
+            !write_client(client, data, size)) {
             std::cerr << "[Server] Client " << client.id
                       << " media send failed, dropping connection\n";
             client.tcp_media = false;  // stop writing to a dead stream
@@ -1300,8 +1609,22 @@ private:
     std::mutex auth_mutex_;
     std::unordered_map<uint32_t, AuthState> auth_failures_;  ///< by peer IPv4
     std::set<uint32_t> kicked_;  ///< peers disconnected from the panel (auth_mutex_)
+    /// Wrong codes from every address in the last minute (auth_mutex_).
+    static constexpr size_t kGlobalFailures = 20;
+    std::deque<std::chrono::steady_clock::time_point> recent_failures_;
+    std::chrono::steady_clock::time_point next_guess_warning_{};
     std::atomic<uint32_t> pin_{0};
     std::atomic<uint8_t>  host_flags_{0};
+
+    // Watching (protocol::WatchCode), all written under clients_mutex_: the
+    // code, the client whose screens watchers get, how many watchers there
+    // are (the last two atomic: has_watchers() reads them every frame without
+    // the lock), and the last watch STREAM_START of each (owner, monitor) for
+    // watchers that join later.
+    uint32_t watch_code_ = 0;
+    std::atomic<uint32_t> watch_owner_{0};
+    std::atomic<int> watcher_count_{0};
+    std::map<std::pair<uint32_t, uint8_t>, protocol::StreamStart> stream_starts_;
 
     // Per-client handler threads, joined in stop(). finished_threads_ marks the
     // ones that have run to completion so the accept loop can reap them.

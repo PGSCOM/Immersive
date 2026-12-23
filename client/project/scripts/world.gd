@@ -22,6 +22,11 @@ const LOOKS := {
 		"floor": Color(0.050, 0.041, 0.036), "pool": Color(0.075, 0.066, 0.056),
 		"ambient": 0.45, "has_floor": true,
 	},
+	# The sky over a web room's hilltop (web_place.gd is its ground).
+	"hill": {
+		"sky": "res://shaders/hill_sky.gdshader", "horizon": Color(0, 0, 0),
+		"floor": Color(0, 0, 0), "pool": Color(0, 0, 0), "ambient": 0.9, "has_floor": false,
+	},
 	"void": {
 		"zenith": Color(0, 0, 0), "horizon": Color(0, 0, 0), "ground": Color(0, 0, 0),
 		"glow": Color(0, 0, 0), "glow_strength": 0.0, "glow_height": 10.0,
@@ -36,6 +41,7 @@ const STANDING_EYE_HEIGHT := 1.55
 
 var look: String = DEFAULT_LOOK
 var passthrough: bool = false
+var _in_web_room := false
 
 var _env: Environment
 var _sky_mat: ShaderMaterial
@@ -90,6 +96,16 @@ func set_look(name: String) -> void:
 	look = name if LOOKS.has(name) else DEFAULT_LOOK
 	_apply()
 
+## In a web room its own sky, whatever the look chosen.
+func set_in_web_room(on: bool) -> void:
+	if on != _in_web_room:
+		_in_web_room = on
+		_apply()
+
+## Where the floor is (y), under the head.
+func floor_y() -> float:
+	return _floor.position.y
+
 func set_passthrough(enabled: bool) -> void:
 	passthrough = enabled
 	_apply()
@@ -97,7 +113,7 @@ func set_passthrough(enabled: bool) -> void:
 func _apply() -> void:
 	if _env == null:
 		return
-	var l: Dictionary = LOOKS[look]
+	var l: Dictionary = LOOKS["hill" if _in_web_room else look]
 	if passthrough:
 		_env.background_mode = Environment.BG_COLOR
 		_env.background_color = Color(0, 0, 0, 0)
@@ -105,6 +121,17 @@ func _apply() -> void:
 		_env.background_mode = Environment.BG_SKY
 	_env.ambient_light_color = Color(0.9, 0.87, 0.8)
 	_env.ambient_light_energy = l.ambient
+	_floor_mat.set_shader_parameter("floor_color", l.floor)
+	_floor_mat.set_shader_parameter("pool_color", l.pool)
+	_floor_mat.set_shader_parameter("horizon_color", l.horizon)
+	_floor.visible = l.has_floor and not passthrough
+	if l.has("sky"):
+		var m := ShaderMaterial.new()
+		m.shader = load(l.sky)
+		m.set_shader_parameter("room_sun", WebPlace.sun)
+		_env.sky.sky_material = m
+		return
+	_env.sky.sky_material = _sky_mat
 	_sky_mat.set_shader_parameter("zenith_color", l.zenith)
 	_sky_mat.set_shader_parameter("horizon_color", l.horizon)
 	_sky_mat.set_shader_parameter("ground_color", l.ground)
@@ -114,7 +141,3 @@ func _apply() -> void:
 	_sky_mat.set_shader_parameter("sun_strength", l.sun_strength)
 	_sky_mat.set_shader_parameter("star_density", l.stars)
 	_sky_mat.set_shader_parameter("star_brightness", l.star_brightness)
-	_floor_mat.set_shader_parameter("floor_color", l.floor)
-	_floor_mat.set_shader_parameter("pool_color", l.pool)
-	_floor_mat.set_shader_parameter("horizon_color", l.horizon)
-	_floor.visible = l.has_floor and not passthrough

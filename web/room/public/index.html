@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1d241f">
+<title>Immersive room</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<canvas id="place" tabindex="-1" aria-hidden="true"></canvas>
+
+<svg width="0" height="0" aria-hidden="true">
+  <!-- Cut from one sheet: solid shapes, one corner taken off each. -->
+  <symbol id="i-mic" viewBox="0 0 24 24"><path d="M10 2h6v9.500L13.500 14H8V4zM4.500 10.500h2V14l2 2h6l3-3v-2.500h2V14L15 18h-2v2.500h4v2H7v-2h4V18H7.500l-3-3z"/></symbol>
+  <symbol id="i-mic-off" viewBox="0 0 24 24"><path d="M10 2h6v7.200L8 13V4zM16 12v-.300l-3 1.500zM4.500 10.500h2v3.200l-2 1zM19.500 10.500V14L15 18h-2v2.500h4v2H7v-2h4V18H8.500l3.600-2h2.400l3-3v-1.500zM2 17.300 21.200 5.700l1 1.700L3 19z"/></symbol>
+  <symbol id="i-hand" viewBox="0 0 24 24"><path d="M7 5h2.200v7h.9V2.500h2.300V12h.9V3.500h2.300v9h.9V7H19v10l-4.500 5H9l-6-8 2-1.500 2 2z"/></symbol>
+  <symbol id="i-screen" viewBox="0 0 24 24"><path d="M4.500 3H22v14H2V5.500zM4.500 6.500v8h15v-9h-14zM8 19h8v2H8z"/></symbol>
+  <symbol id="i-board" viewBox="0 0 24 24"><path d="M4.500 2H22v13h-8l5 7h-2.600l-4.400-6-4.400 6H5l5-7H2V4.500zM6 11.500 9 7l2.500 3L15 6l3 3.200V7.500L15 4l-3.500 4L9 4.800 6 9z"/></symbol>
+  <symbol id="i-people" viewBox="0 0 24 24"><path d="M6 3h5v5H4V5zM3 21l1.500-11h6L12 21zM15 6h5v4.500h-6V7zM14 21l.500-9h5.200L21 21z"/></symbol>
+  <symbol id="i-room" viewBox="0 0 24 24"><path d="M4 4h16v2.400H4zM4 10.800h10v2.400H4zM4 17.600h16V20H4z"/></symbol>
+</svg>
+
+<main id="entry">
+  <form id="join" autocomplete="off">
+    <h1 id="join-title">Step onto the floor</h1>
+    <label class="field">Your name
+      <input id="name" maxlength="32" required autocomplete="nickname" enterkeyhint="go">
+    </label>
+    <fieldset><legend>Hat</legend><div id="hats" class="choices"></div></fieldset>
+    <fieldset><legend>Cloak</legend><div id="dyes" class="choices dyes"></div></fieldset>
+    <label class="field" id="pin-field">Room PIN, if someone gave you one
+      <input id="pin" inputmode="numeric" pattern="[0-9 ]{6,7}" maxlength="7" title="Six digits">
+    </label>
+    <button id="enter" class="go">Open a room</button>
+    <p id="join-note" role="status"></p>
+  </form>
+</main>
+
+<div id="hud" hidden>
+  <section id="top" aria-label="What is going on">
+    <div id="question" hidden>
+      <p id="q-text"></p>
+      <div id="tally" aria-live="polite"></div>
+      <label id="lean"><span id="lean-no"></span><input id="lean-range" type="range" min="-1" max="1" step="1" value="0" aria-label="Where you stand"><span id="lean-yes"></span></label>
+    </div>
+    <p id="focus" hidden></p>
+    <p id="queue" hidden></p>
+    <p id="says" role="status" hidden></p>
+  </section>
+
+  <aside id="people" class="panel" aria-label="People and chat" hidden>
+    <header><h2>People</h2><button class="plain" data-close>Close</button></header>
+    <ul id="list"></ul>
+    <h2 class="second">Chat</h2>
+    <ol id="chat" aria-live="polite" tabindex="0"></ol>
+    <form id="say">
+      <input id="say-text" maxlength="500" aria-label="Message" placeholder="Write to everyone" autocomplete="off" enterkeyhint="send">
+      <button class="go">Send</button>
+    </form>
+  </aside>
+
+  <aside id="room" class="panel" aria-label="This room" hidden>
+    <header><h2>This room</h2><button class="plain" data-close>Close</button></header>
+    <div class="scroll">
+      <div class="block">
+        <p class="big" id="room-pin"></p>
+        <p class="quiet">The PIN for headsets. Everyone else opens the link.</p>
+        <button id="copy" class="go">Copy the link</button>
+        <p id="link" class="quiet"></p>
+      </div>
+      <form class="block" id="task-form">
+        <label class="field">What you are working on
+          <input id="task" maxlength="80" placeholder="Shown next to your name">
+        </label>
+      </form>
+      <form class="block" id="ask">
+        <h3>Ask the floor</h3>
+        <p class="quiet">People walk to the side they agree with.</p>
+        <label class="field">Question <input id="ask-text" maxlength="140" required></label>
+        <div class="pair">
+          <label class="field">Left side <input id="ask-no" maxlength="24" value="No"></label>
+          <label class="field">Right side <input id="ask-yes" maxlength="24" value="Yes"></label>
+        </div>
+        <button class="go" id="ask-go">Ask</button>
+        <button type="button" class="plain" id="ask-end" hidden>End the question</button>
+      </form>
+      <div class="block">
+        <h3>Focus together</h3>
+        <p class="quiet">Microphones go off, and a chime brings everyone back.</p>
+        <div class="row" id="focus-set">
+          <button class="plain" data-min="15">15 min</button><button class="plain" data-min="25">25 min</button><button class="plain" data-min="50">50 min</button><button class="plain" data-min="0" hidden>Stop</button>
+        </div>
+      </div>
+      <div class="block">
+        <label class="check"><input type="checkbox" id="hold"> Hold to talk (or the space bar)</label>
+        <label class="check" id="lock-row"><input type="checkbox" id="lock"> Lock the room: nobody else can join</label>
+      </div>
+      <button id="leave" class="plain">Leave the room</button>
+    </div>
+  </aside>
+
+  <nav id="bar" aria-label="Controls">
+    <button id="b-hand" aria-pressed="false"><svg><use href="#i-hand"/></svg><span>Hand</span></button>
+    <button id="b-screen"><svg><use href="#i-screen"/></svg><span>Share</span></button>
+    <button id="b-mic" aria-pressed="false"><svg><use href="#i-mic-off"/></svg><span>Talk</span></button>
+    <button id="b-board"><svg><use href="#i-board"/></svg><span>Board</span></button>
+    <button id="b-people" aria-expanded="false" aria-controls="people"><svg><use href="#i-people"/></svg><span>People</span></button>
+    <button id="b-room" aria-expanded="false" aria-controls="room"><svg><use href="#i-room"/></svg><span>Room</span></button>
+  </nav>
+</div>
+
+<section id="viewer" aria-label="Close-up" hidden>
+  <canvas id="view"></canvas>
+  <div id="tools">
+    <p id="view-title"></p>
+    <div id="inks" class="row" role="group" aria-label="Pen"></div>
+    <button class="plain" id="v-undo">Undo</button>
+    <button class="plain" id="v-clear">Clear</button>
+    <button class="plain" id="v-freeze" aria-pressed="false">Freeze</button>
+    <button class="plain" id="v-fit">Fit</button>
+    <button class="plain" id="v-down">Take it down</button>
+    <button class="go" id="v-close">Back to the floor</button>
+  </div>
+</section>
+
+<button id="resume" hidden>Tap to hear the room again</button>
+<noscript>This room needs JavaScript.</noscript>
+</body>
+</html>

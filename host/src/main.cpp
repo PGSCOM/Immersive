@@ -7,6 +7,7 @@
 #include "encoder/encoder.h"
 #include "encoder/mf_encoder.h"
 #include "network/server.h"
+#include "network/tls.h"
 #include "input/input_injector.h"
 #include "driver/idd_manager.h"
 #include "audio/audio_capture.h"
@@ -19,6 +20,7 @@
 #include <iostream>
 #include <thread>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <map>
 #include <set>
@@ -85,6 +87,98 @@ namespace {
             }
         }
     }
+
+    /// What watchers (protocol.h WatchCode) see of one stream: a copy of its
+    /// own, MJPEG (every client decodes it, a PC too), at most kWidth wide and
+    /// kFps, scaled and encoded on its own thread from the newest frame the
+    /// stream worker hands it, and sent to the watchers only. The owner's
+    /// stream (codec, rate, keyframes) never depends on who watches, and a
+    /// watcher needs no keyframe: every frame stands alone.
+    /// ponytail: MJPEG for everyone; H.264 to watchers that decode it would
+    /// take less of their Wi-Fi.
+    class WatchStream {
+    public:
+        static constexpr uint32_t kWidth = 1280, kFps = 8, kQuality = 60;
+
+        WatchStream(immersive::INetworkServer& server, uint32_t owner, uint8_t monitor_id,
+                    uint32_t width, uint32_t height, uint32_t first_frame)
+            : server_(server), owner_(owner), monitor_(monitor_id), frame_(first_frame) {
+            w_ = std::max(2u, std::min(width, kWidth) & ~1u);
+            h_ = std::max(2u, static_cast<uint32_t>(uint64_t(height) * w_ / std::max(width, 1u)) & ~1u);
+            immersive::protocol::StreamStart s{};
+            s.monitor_id = monitor_id;
+            s.width = static_cast<uint16_t>(w_);
+            s.height = static_cast<uint16_t>(h_);
+            s.codec = 2;  // MJPEG
+            s.first_frame = first_frame;
+            server_.send_watch_start(owner, s);
+            thread_ = std::thread([this] { run(); });
+        }
+
+        ~WatchStream() {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stop_ = true;
+            }
+            wake_.notify_one();
+            thread_.join();
+        }
+
+        /// The frame (BGRA) the stream just sent: copied for the watchers when
+        /// somebody watches, the last one is done and 1/kFps has passed.
+        void offer(const uint8_t* pixels, uint32_t w, uint32_t h, uint32_t pitch) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_ < std::chrono::milliseconds(1000 / kFps) || !server_.has_watchers(owner_)) return;
+            std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+            if (!lock.owns_lock() || pending_) return;
+            src_.assign(pixels, pixels + static_cast<size_t>(pitch) * h);
+            src_w_ = w;
+            src_h_ = h;
+            src_pitch_ = pitch;
+            pending_ = true;
+            last_ = now;
+            wake_.notify_one();
+        }
+
+    private:
+        void run() {
+            auto encoder = immersive::create_encoder(immersive::EncoderBackend::SOFTWARE);
+            immersive::EncoderConfig cfg;
+            cfg.width = w_;
+            cfg.height = h_;
+            cfg.fps = kFps;
+            cfg.jpeg_quality = kQuality;
+            const bool ok = encoder && encoder->initialize(cfg);
+            std::vector<uint8_t> scaled(static_cast<size_t>(w_) * h_ * 4);
+            std::unique_lock<std::mutex> lock(mutex_);
+            for (;;) {
+                wake_.wait(lock, [this] { return stop_ || pending_; });
+                if (stop_) return;
+                scale_bgra_bilinear(src_.data(), src_w_, src_h_, src_pitch_, scaled.data(), w_, h_);
+                pending_ = false;  // a new frame may be offered while this one encodes
+                lock.unlock();
+                if (ok) {
+                    for (const auto& pkt : encoder->encode(scaled.data(), w_, h_, w_ * 4, 0))
+                        server_.send_watch_packet(owner_, monitor_, frame_++, pkt.data.data(),
+                                                  static_cast<uint32_t>(pkt.data.size()));
+                }
+                lock.lock();
+            }
+        }
+
+        immersive::INetworkServer& server_;
+        const uint32_t owner_;
+        const uint8_t monitor_;
+        uint32_t w_ = 0, h_ = 0;
+        uint32_t frame_;
+        std::chrono::steady_clock::time_point last_{};
+        std::mutex mutex_;
+        std::condition_variable wake_;
+        bool stop_ = false, pending_ = false;
+        std::vector<uint8_t> src_;
+        uint32_t src_w_ = 0, src_h_ = 0, src_pitch_ = 0;
+        std::thread thread_;
+    };
 
     /// Run a shell command and wait for it. popen, not std::system: POSIX
     /// system() ignores SIGINT while the child runs, so a Ctrl+C landing
@@ -168,6 +262,9 @@ namespace {
                   << "                      default a random one is created once and kept in\n"
                   << "                      the settings folder\n"
                   << "  --no-pin            Let any device on the network connect without a PIN\n"
+                  << "  --allow-plaintext   Also let headsets on the network connect unencrypted\n"
+                  << "                      (older versions of the app). Their PIN, input and\n"
+                  << "                      screens then cross the network in the clear\n"
                   << "  --view-only         Share the screens but ignore mouse and keyboard\n"
                   << "                      from headsets (no remote control)\n"
                   << "  --stub              Fake displays and logged-only input, for protocol\n"
@@ -190,6 +287,7 @@ namespace {
 }
 
 int main(int argc, char* argv[]) {
+    std::cout << std::unitbuf;  // a log sent to a file keeps its last lines if we are killed
     std::cout << "=== Immersive-2 Host v0.1.0 ===\n\n";
 
     // Register signal handlers for graceful shutdown
@@ -226,6 +324,7 @@ int main(int argc, char* argv[]) {
     bool     stub         = false;
     int64_t  pin_arg      = settings.pin_enabled ? -1 : 0;  // -1: persistent random PIN, 0: --no-pin
     bool     ui_enable    = true;
+    bool     allow_plaintext = false;  // --allow-plaintext
     uint16_t panel_port   = 19803;
     bool     port_given   = false;
 
@@ -256,6 +355,8 @@ int main(int argc, char* argv[]) {
             usb_enable = false;
         } else if (arg == "--no-pin") {
             pin_arg = 0;
+        } else if (arg == "--allow-plaintext") {
+            allow_plaintext = true;
         } else if (arg == "--view-only") {
             view_only = true;
         } else if (arg == "--pin" && i + 1 < argc) {
@@ -576,7 +677,7 @@ int main(int argc, char* argv[]) {
                             static_cast<uint32_t>(ceil * server->link_rate_scale(client_id)));
         };
         enc_config.bitrate_kbps = link_kbps(cfg.bitrate_kbps > 0
-            ? std::min<uint32_t>(cfg.bitrate_kbps, 100000) : enc_config.bitrate_kbps);
+            ? std::min<uint32_t>(uint32_t{cfg.bitrate_kbps}, 100000) : enc_config.bitrate_kbps);
         // The rate control's buffer, i.e. the largest frame: an IDR. A whole
         // desktop needs a big one to be sharp at once (hevc_vaapi, a 1920x1200
         // page of text: 0.6 Mbit gave 19 dB and ~20 blurred frames after it,
@@ -675,7 +776,7 @@ int main(int argc, char* argv[]) {
         // this thread encodes in time, and applies that to the running encoder.
         uint32_t ceil_kbps = 0, ceil_quality = 0, fps_cap = 0;
         auto take_cfg = [&](const immersive::protocol::StreamConfig& c) {
-            ceil_kbps = c.bitrate_kbps > 0 ? std::min<uint32_t>(c.bitrate_kbps, 100000)
+            ceil_kbps = c.bitrate_kbps > 0 ? std::min<uint32_t>(uint32_t{c.bitrate_kbps}, 100000)
                                            : immersive::EncoderConfig{}.bitrate_kbps;
             ceil_quality = (c.jpeg_quality >= 10 && c.jpeg_quality <= 95) ? c.jpeg_quality
                                                                           : jpeg_quality.load();
@@ -776,6 +877,7 @@ int main(int argc, char* argv[]) {
         start_info.codec       = actual_codec;  // 0=H264 1=HEVC 2=MJPEG 3=AV1
         start_info.first_frame = first_frame;
         server->send_stream_start(client_id, start_info);
+        WatchStream watch(*server, client_id, monitor_id, out_w, out_h, first_frame);
         ctx->codec = actual_codec;
         ctx->width = static_cast<uint16_t>(out_w);
         ctx->height = static_cast<uint16_t>(out_h);
@@ -977,12 +1079,16 @@ int main(int argc, char* argv[]) {
                     pkt.data.data(),
                     static_cast<uint32_t>(pkt.data.size()));
                 ctx->bytes += pkt.data.size();
-            }
-            if (!packets.empty()) {
+                // One number per packet: an encoder that was briefly busy
+                // hands over two at once, and the client drops the second of
+                // two frames with the same number without noticing a loss.
                 frame_high_water[monitor_id].store(frame_number);
                 frame_number++;  // number only frames actually sent
                 ctx->frames++;
+            }
+            if (!packets.empty()) {
                 last_sent = now;
+                watch.offer(pixels, w, h, pitch);
             }
             last_frame = std::move(frame);
             last_frame_unsent = false;
@@ -1020,10 +1126,7 @@ int main(int argc, char* argv[]) {
     };
 
     auto send_stream_stop = [&](uint32_t client_id, uint8_t monitor_id) {
-        immersive::protocol::StreamStop stop_msg = { monitor_id };
-        server->send_control_message(client_id,
-                                     immersive::protocol::MessageType::STREAM_STOP,
-                                     &stop_msg, sizeof(stop_msg));
+        server->send_stream_stop(client_id, monitor_id);
     };
 
     // Stop every stream. Caller holds ops_mutex.
@@ -1478,10 +1581,19 @@ int main(int argc, char* argv[]) {
                                : [] { uint32_t p = 0; std::ifstream(config_dir() / "pairing-pin") >> p; return p; }();
     settings.pin_enabled = pin_arg != 0;
     srv_config.pin = settings.pin_enabled ? settings.pin.load() : 0;
+    // This PC's TLS identity (docs/SECURITY.md): headsets pin it when they
+    // pair, and show its fingerprint next to the PIN prompt.
+    srv_config.identity = immersive::tls::Identity::load_or_create(config_dir());
+    srv_config.allow_plaintext = allow_plaintext;
+    const std::string fingerprint = srv_config.identity ? srv_config.identity->fingerprint() : "";
+    if (!srv_config.identity)
+        std::cerr << "[Host] No TLS: only this PC" << (allow_plaintext ? " and unencrypted headsets" : "")
+                  << " can connect\n";
+    settings.fingerprint = fingerprint;
 
     // A headset asked to pair: show the PIN on this PC's screen, since the
     // host may be running with no visible console. At most one every 5 s.
-    server->set_on_pin_requested([&settings](const std::string& peer_ip) {
+    server->set_on_pin_requested([&settings, fingerprint](const std::string& peer_ip) {
         static std::atomic<int64_t> last_s{-5};
         const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1489,7 +1601,9 @@ int main(int argc, char* argv[]) {
         if (now - prev < 5 || !last_s.compare_exchange_strong(prev, now)) return;
         const std::string p = std::to_string(settings.pin.load());
         notify_desktop("Immersive-2 PIN: " + p.substr(0, 3) + " " + p.substr(3),
-                       "A headset at " + peer_ip + " wants to connect. Type this PIN in it.");
+                       "A headset at " + peer_ip + " wants to connect. Type this PIN in it" +
+                       (fingerprint.empty() ? std::string(".")
+                                            : " if it shows this PC's code " + fingerprint + "."));
     });
 
     if (!server->start(srv_config)) {
@@ -1564,6 +1678,10 @@ int main(int argc, char* argv[]) {
     } else {
         std::cout << "    PIN       off: any device on this network can connect\n";
     }
+    if (!fingerprint.empty())
+        std::cout << "    Identity  " << fingerprint << "   (the headset shows it when it asks for the PIN)\n";
+    std::cout << "    Network   " << (srv_config.identity ? "encrypted (TLS)" : "this PC only")
+              << (allow_plaintext ? ", unencrypted headsets allowed too (--allow-plaintext)" : "") << "\n";
     std::cout << "    Control   " << (view_only ? "off (--view-only): headsets can only watch"
                                                : "on: headsets drive the mouse and keyboard") << "\n"
               << "    Virtual   " << (vdm_ok ? "headsets can add up to 4 virtual screens"
@@ -1632,8 +1750,58 @@ int main(int argc, char* argv[]) {
             it = graveyard.erase(it);
         }
     };
+    bool was_view_only = view_only;
+#ifdef _WIN32
+    // Windows' own monitor layout: a monitor plugged in, unplugged, moved or
+    // at another resolution changes it. Cheap enough to look every pass.
+    auto monitor_layout = [] {
+        std::vector<LONG> v;
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR, HDC, LPRECT r, LPARAM out) -> BOOL {
+            auto& o = *reinterpret_cast<std::vector<LONG>*>(out);
+            o.insert(o.end(), {r->left, r->top, r->right, r->bottom});
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&v));
+        return v;
+    };
+    auto layout_known = monitor_layout();
+    auto layout_seen = layout_known;
+    auto layout_since = std::chrono::steady_clock::now();
+#endif
     while (g_running) {
         reap_graveyard(false);
+        // Switched to view-only with a button or key held: its release will
+        // be refused, so let go here.
+        if (view_only && !was_view_only) release_input();
+        was_view_only = view_only;
+#ifdef _WIN32
+        {
+            const auto layout = monitor_layout();
+            const auto now = std::chrono::steady_clock::now();
+            if (layout != layout_seen) {
+                layout_seen = layout;
+                layout_since = now;
+            } else if (layout != layout_known && !layout.empty() &&
+                       now - layout_since > std::chrono::seconds(1)) {  // it has settled
+                layout_known = layout;
+                std::cout << "[Host] The monitors changed, reading them again\n";
+                std::lock_guard<std::mutex> ops(ops_mutex);
+                refresh_displays(0xFF);
+                {
+                    std::scoped_lock lock(displays_mutex, input_scale_mutex);
+                    for (const auto& d : displays) {
+                        auto it = input_scale.find(d.id);
+                        if (it == input_scale.end() || !d.width || !d.height) continue;
+                        InputScale& sc = it->second;  // same stream size, new monitor size
+                        sc.sx *= static_cast<double>(d.width) / sc.native_w;
+                        sc.sy *= static_cast<double>(d.height) / sc.native_h;
+                        sc.native_w = d.width;
+                        sc.native_h = d.height;
+                    }
+                }
+                broadcast_monitor_list();
+            }
+        }
+#endif
         if (screen_off_client && (view_only || screen_off_client != input_client_id ||
                                   steady_ms() > screen_off_until_ms)) {
             std::lock_guard<std::mutex> ops(ops_mutex);

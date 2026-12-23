@@ -321,6 +321,7 @@ public:
             if (!frame_cv_.wait_for(lock,
                     std::chrono::milliseconds(timeout_ms),
                     [this] { return frame_pending_ || !capturing_ || item_closed_; })) {
+                check_device();
                 return nullptr;  // timeout
             }
             if (!capturing_ || item_closed_) return nullptr;
@@ -372,6 +373,7 @@ public:
                 staging_.Reset();
                 if (FAILED(d3d_device_->CreateTexture2D(&staging_desc, nullptr, &staging_))) {
                     wgc_frame.Close();
+                    check_device();
                     return nullptr;
                 }
                 staging_desc_ = staging_desc;
@@ -384,6 +386,7 @@ public:
             HRESULT hr = d3d_context_->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
             if (FAILED(hr)) {
                 wgc_frame.Close();
+                check_device();
                 return nullptr;
             }
 
@@ -409,13 +412,25 @@ public:
             std::cerr << "[WgcCapture] acquire_frame error: "
                       << winrt::to_string(e.message()) << "\n";
             wgc_frame.Close();
+            check_device();
             return nullptr;
         }
     }
 
-    bool is_capturing() const override { return capturing_ && !item_closed_; }
+    bool is_capturing() const override {
+        return fallback_ ? fallback_->is_capturing() : (capturing_ && !item_closed_);
+    }
 
 private:
+    /// A GPU reset or a driver update kills the device and no frame ever comes
+    /// again: count it as a lost source, so the worker restarts the capture.
+    void check_device() {
+        if (d3d_device_ && FAILED(d3d_device_->GetDeviceRemovedReason())) {
+            std::cerr << "[WgcCapture] The graphics device was reset\n";
+            item_closed_ = true;
+        }
+    }
+
     /// Read from the FrameArrived callback thread as well as the capture
     /// thread, so it must not be a plain bool.
     std::atomic<bool> capturing_{false};

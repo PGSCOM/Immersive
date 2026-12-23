@@ -15,6 +15,7 @@ const MAX_SCREENS := 3
 const RECONNECT_DELAY := 5.0    ## Seconds between reconnect attempts
 const LATENCY_INTERVAL := 2.0   ## Seconds between latency probes
 const CONFIG_PATH := "user://immersive2_config.cfg"
+const NetworkClient := preload("res://scripts/network_client.gd")
 const WORKSPACE_PATH := "user://immersive2_workspace.json"
 ## Screens sit on an arc this far from the eyes, a little below eye level.
 const ARC_RADIUS := 1.25
@@ -40,6 +41,7 @@ const CODEC_NAMES := {0: "H.264", 1: "HEVC", 2: "MJPEG", 3: "AV1"}
 @onready var left_controller: XRController3D = $XROrigin3D/LeftController
 @onready var right_controller: XRController3D = $XROrigin3D/RightController
 @onready var virtual_keyboard: Node3D = get_node_or_null("VirtualKeyboard")
+var whiteboard: Whiteboard = null
 
 # ---------------------------------------------------------------------------
 # State
@@ -54,6 +56,9 @@ var host_udp_port: int = 19801
 var curved_screen_enabled: bool = true
 var curved_screen_amount: float = 0.5
 var passthrough_enabled: bool = false
+## In passthrough, draw the bare hands over the screens and panels that hide
+## the real ones (hand_input.gd); elsewhere the room shows them.
+var passthrough_hands: bool = true
 var look: String = "night"
 ## Draw the screens as OpenXR compositor layers (sharper text) when the
 ## runtime supports them.
@@ -75,6 +80,23 @@ var ray_angle_deg: float = 40.0
 var screens_face_me: bool = false
 ## Pixels of the last virtual screen added or changed: the size page starts there.
 var virtual_size := Vector2i(1920, 1080)
+
+## The multiplayer room (room.gd: avatars, voice, shared screens), and the
+## menu's "Show my screens to the room" switch. Never saved: every room
+## starts with the screens private.
+var room: Room = null
+var share_screens: bool = false
+## The code this PC lets watchers in with (protocol.h WatchCode; 0 = not
+## sharing), and the latency probe whose answer proves the host has it: only
+## then does the room learn where to watch from.
+var _watch_code: int = 0
+var _watch_probe: int = -1
+var _room_screens_s: float = 0.0
+var _room_notice: String = ""
+## The room joined last (the menu's address field starts there) and its port.
+var _room_address: String = ""
+var _room_port: int = Room.PORT
+var _room_mic: bool = true
 
 # Stream quality settings (sent to the host via STREAM_CONFIG).
 ## Protocol codec value: 0 = H.264, 1 = HEVC, 2 = MJPEG, 3 = AV1.
@@ -113,6 +135,9 @@ var _sw_decoders: Dictionary = {}
 
 ## Codec and size each monitor streams at, for the connection details.
 var _stream_info: Dictionary = {}
+## Monitor id -> frames in a row its hardware decoder refused.
+var _decoder_fails: Dictionary = {}
+const DECODER_FAILS_MAX := 60
 
 ## Last keyframe-request time per monitor (ms), to throttle loss recovery.
 var _last_keyframe_req_ms: Dictionary = {}
@@ -148,6 +173,20 @@ var _connect_after_probe: bool = false
 
 ## Pairing PINs by host ("ip:<addr>" and "name:<pc name>").
 var _pins: Dictionary = {}
+## The certificates of the PCs we paired with, keyed like _pins: every TLS
+## connection to them must show it, and only such a connection gets the PIN
+## (docs/SECURITY.md).
+var _certs: Dictionary = {}
+## A first contact's IDENTITY ({ip, cert, changed}): its fingerprint is on
+## the PIN prompt, and the connection that sends the PIN is pinned to it.
+## changed: the PC showed another certificate than the one we had paired
+## with (which stays ours until a PIN typed for the new one is accepted).
+var _candidate := {}
+## The certificate this connection is pinned to ("" = a first contact).
+var _conn_cert := ""
+## A pinned handshake failed: the next connection is a first contact, to see
+## which certificate the PC shows now.
+var _check_identity := false
 ## Name of the PC we are talking to (from HELLO_ACK or discovery).
 var _host_name: String = ""
 ## Reconnect to the last PC on launch (on after a successful connection,
@@ -181,6 +220,19 @@ var _debug_capture_count: int = 0
 var _cmdline_monitors: Array = []
 ## --im2-virtual=WxH: ask for a virtual screen of that size once connected.
 var _cmdline_virtual := Vector2i.ZERO
+## --im2-room=open|IP, --im2-room-pin, --im2-name, --im2-tone: a room from the
+## command line (tests); --im2-share shares the screens in it.
+var _cmdline_room := ""
+var _cmdline_room_pin := 0
+var _cmdline_name := ""
+## --im2-tone / --im2-no-mic: the room hears a tone / nothing from us (Room.voice_from).
+var _cmdline_voice := "mic"
+## --im2-board: show the whiteboard and draw a line on it; --im2-board-open:
+## whoever joins may draw on it; --im2-draw-remote: draw a line on the first
+## board of someone else's that lets us (tests).
+var _cmdline_board := false
+var _cmdline_board_open := false
+var _cmdline_draw_remote := false
 ## Driven from the command line (tests, adb): settings and layout stay as
 ## the user left them.
 var _ephemeral: bool = false
@@ -210,6 +262,7 @@ var _linked: Dictionary = {}
 ## dropped anywhere else, a screen is free again.
 var _snapped_to: Dictionary = {}
 var _save_timer: Timer
+var _hand_mask: ShaderMaterial = null
 
 # ---------------------------------------------------------------------------
 # Lifecycle
@@ -222,6 +275,10 @@ func _ready() -> void:
 	_init_hand_input()
 	_init_network()
 	_init_ui_overlay()
+	whiteboard = Whiteboard.new()
+	whiteboard.name = "Whiteboard"
+	add_child(whiteboard)
+	_init_room()
 	_save_timer = Timer.new()
 	_save_timer.one_shot = true
 	_save_timer.timeout.connect(save_workspace_layout)
@@ -259,11 +316,18 @@ func _process(delta: float) -> void:
 	_handle_debug_capture(delta)
 	_update_decoders()
 	_update_snap_preview()
-	_sort_layers()
+	_sort_layers(delta)
+	_update_room(delta)
 
 ## Compositor layers ignore depth: farther screens get a lower sort_order so a
-## nearer one is drawn over them where they overlap.
-func _sort_layers() -> void:
+## nearer one is drawn over them where they overlap. Whether a screen hides
+## something of the room (one ray per screen and per point of everyone else,
+## Room.occluder_points(): dozens of people's worth on a headset's CPU) is
+## worked out OCCLUSION_S apart, not every frame, and not at all outside a room.
+const OCCLUSION_S := 0.1
+var _occlusion_s := 0.0
+
+func _sort_layers(delta: float = 0.0) -> void:
 	if not compositor_layers or not xr_camera:
 		return
 	var eye := xr_camera.global_position
@@ -272,6 +336,22 @@ func _sort_layers() -> void:
 		< eye.distance_squared_to(b.global_position))
 	for i in panels.size():
 		panels[i].set_layer_order(-1 - i)
+	_occlusion_s += delta
+	if _occlusion_s < OCCLUSION_S:
+		return
+	_occlusion_s = 0.0
+	var room_points: Array = room.occluder_points() if room and room.state == Room.State.IN else []
+	for p in panels:
+		p.draw_mesh_over_layer(not room_points.is_empty() and _hides_any(p, eye, room_points))
+
+## Whether `panel` stands between the eye and one of `points` (world).
+func _hides_any(panel: Node3D, eye: Vector3, points: Array) -> bool:
+	for at: Vector3 in points:
+		var to := at - eye
+		var hit: Dictionary = panel.ray_to_screen_hit(eye, to.normalized())
+		if hit.get("valid", false) and hit.distance < to.length():
+			return true
+	return false
 
 # ---------------------------------------------------------------------------
 # XR helpers
@@ -306,7 +386,7 @@ func _connect_xr_signals() -> void:
 # ---------------------------------------------------------------------------
 
 func _init_network() -> void:
-	network_client = preload("res://scripts/network_client.gd").new()
+	network_client = NetworkClient.new()
 	network_client.name = "NetworkClient"
 	add_child(network_client)
 
@@ -316,6 +396,8 @@ func _init_network() -> void:
 	network_client.virtual_display_result.connect(_on_virtual_display_result)
 	network_client.screen_off_changed.connect(_show_screen_off)
 	network_client.connection_rejected.connect(_on_connection_rejected)
+	network_client.identity_received.connect(_on_identity)
+	network_client.tls_failed.connect(_on_tls_failed)
 	network_client.monitor_list_received.connect(_on_monitor_list)
 	network_client.stream_started.connect(_on_stream_started)
 	network_client.stream_stopped.connect(_on_stream_stopped)
@@ -388,8 +470,20 @@ func connect_to_host() -> void:
 	_update_overlay_state()
 	var port := _usb_port if _on_usb() and _usb_port > 0 else host_tcp_port
 	print("[Immersive-2] Connecting to %s:%d..." % [host_ip, port])
-	network_client.connect_to_server(host_ip, port, host_udp_port, _use_tcp_media(),
-		_pin_for_host())
+	# Over the network the PIN only goes to the certificate we paired with,
+	# or to the one a first contact showed (its fingerprint was on the prompt).
+	# A PIN just typed goes to the certificate whose code the prompt showed.
+	var pin := _pin_for_host()
+	var candidate: String = _candidate.cert if _candidate.get("ip", "") == host_ip else ""
+	var cert := ""
+	if not _check_identity:
+		cert = candidate if _pins.has("pending") and not candidate.is_empty() else _cert_for_host()
+		if cert.is_empty():
+			cert = candidate
+	if cert.is_empty() and not host_ip.begins_with("127."):
+		pin = 0
+	_conn_cert = cert
+	network_client.connect_to_server(host_ip, port, host_udp_port, _use_tcp_media(), pin, 0, cert)
 	_should_reconnect = true
 
 ## Probe the cable unless we are on it already or the user disconnected.
@@ -431,6 +525,8 @@ func disconnect_from_host() -> void:
 	if audio_receiver:
 		audio_receiver.stop()
 	_audio_on = false
+	_pending_virtual_id = -1
+	_match.clear()
 	current_state = State.DISCONNECTED
 	_show_screen_off(false)
 	active_monitor_ids.clear()
@@ -438,6 +534,7 @@ func disconnect_from_host() -> void:
 	_update_overlay_monitors()
 	_clear_all_screens()
 	_update_discovery()
+	_on_room_changed()
 
 ## The name a discovered PC answers with at `ip`, if any.
 func _name_for_ip(ip: String) -> String:
@@ -451,6 +548,38 @@ func _pin_for_host() -> int:
 	if not _host_name.is_empty() and _pins.has("name:" + _host_name):
 		return int(_pins["name:" + _host_name])
 	return int(_pins.get("ip:" + host_ip, 0))
+
+## The certificate we paired with for this PC ("" if none yet).
+func _cert_for_host() -> String:
+	if not _host_name.is_empty() and _certs.has("name:" + _host_name):
+		return str(_certs["name:" + _host_name])
+	return str(_certs.get("ip:" + host_ip, ""))
+
+## IDENTITY: the certificate of the PC we are talking to. On a first contact
+## it is the candidate the PIN will go to; when a pinned handshake failed,
+## it says whether the PC really has another certificate now.
+func _on_identity(cert: String) -> void:
+	if host_ip.begins_with("127.") or not _conn_cert.is_empty():
+		return  # the cable, or pinned: the one we know (kept on HELLO_ACK)
+	var known := _cert_for_host()
+	var changed := not known.is_empty() and cert != known
+	if _check_identity:
+		_check_identity = false
+		if changed:
+			print("[Immersive-2] %s shows another certificate (%s): pair again" %
+				[host_ip, NetworkClient.fingerprint(cert)])
+	_candidate = {"ip": host_ip, "cert": cert, "changed": changed}
+
+## A pinned TLS handshake failed: next time, see what the PC shows now. One
+## that was not pinned failed too: most likely a PC without TLS (an older
+## Immersive-2), which must not get our PIN in the clear.
+func _on_tls_failed(pinned: bool) -> void:
+	if pinned:
+		_check_identity = true
+		_reconnect_timer = RECONNECT_DELAY  # straight away
+	elif ui_overlay:
+		ui_overlay.set_notice("Could not connect securely to %s. If it runs an older Immersive-2, update it." %
+			(_host_name if not _host_name.is_empty() else host_ip))
 
 ## Toggle a monitor: selecting a new one adds a screen (up to MAX_SCREENS),
 ## selecting an active one removes its screen. The full selection is sent to
@@ -499,6 +628,7 @@ func _apply_panel_visual_settings(panel: MeshInstance3D) -> void:
 		panel.set_curvature(curved_screen_enabled, curved_screen_amount)
 	if panel and panel.has_method("set_compositor_layer"):
 		panel.set_compositor_layer(compositor_layers and layers_supported(), xr_origin)
+	_apply_hand_mask()
 
 ## Whether the OpenXR runtime composites layers itself (Quest, Pico and
 ## SteamVR do); otherwise the screens stay ordinary meshes.
@@ -519,11 +649,13 @@ func _apply_visual_settings_to_all_panels() -> void:
 func _live_panels() -> Array:
 	return screen_panels.filter(func(p): return is_instance_valid(p))
 
-## What a pointer ray lands on: the NEAREST of the menu, the keyboard, every
-## screen and every grab bar (vr_input.gd and hand_input.gd both use it).
-## Returns {} on a miss, else { kind: "overlay" / "keyboard" / "panel" / "bar",
+## What a pointer ray lands on: the NEAREST of the menu, the keyboard, the
+## whiteboard, every screen and every grab bar (vr_input.gd and hand_input.gd
+## both use it). Returns {} on a miss, else { kind: "overlay" / "keyboard" /
+## "whiteboard" / "panel" / "bar",
 ## distance, and uv (overlay, panel), panel + monitor_id (panel), target (the
-## node a bar moves: a screen, the menu, the keyboard or a ResizeHandle) + bar
+## node a bar moves: a screen, the menu, the keyboard, the whiteboard or a
+## ResizeHandle) + bar
 ## (the GrabBar or ResizeHandle, both have mark_hovered()) }.
 func pick(ray_origin: Vector3, ray_direction: Vector3) -> Dictionary:
 	var hits: Array = []
@@ -534,6 +666,19 @@ func pick(ray_origin: Vector3, ray_direction: Vector3) -> Dictionary:
 		var kb: Dictionary = virtual_keyboard.ray_hit(ray_origin, ray_direction)
 		if not kb.is_empty():
 			hits.append({"kind": "keyboard", "distance": kb.distance})
+	# Ours draws; someone else's draws if they let us, else it just stops the
+	# pointer (and its bar moves it, here only).
+	for b in _boards():
+		var wb: Dictionary = b.ray_hit(ray_origin, ray_direction)
+		if not wb.is_empty():
+			var drawable: bool = b == whiteboard or room.may_draw_on(b)
+			hits.append({"kind": "whiteboard" if drawable else "remote", "distance": wb.distance, "board": b})
+	if is_instance_valid(whiteboard) and whiteboard.visible:
+		var wb := whiteboard.ray_hit(ray_origin, ray_direction)
+		for handle in whiteboard.resize_handles:
+			var d: float = handle.probe(ray_origin, ray_direction)
+			if d >= 0.0 and wb.is_empty():
+				hits.append({"kind": "bar", "distance": d, "rank": d + 0.06, "target": handle, "bar": handle})
 	var owners: Array = _live_panels()
 	for p in owners:
 		var h: Dictionary = p.ray_to_screen_hit(ray_origin, ray_direction)
@@ -546,7 +691,16 @@ func pick(ray_origin: Vector3, ray_direction: Vector3) -> Dictionary:
 			var d: float = handle.probe(ray_origin, ray_direction)
 			if d >= 0.0 and not on_screen:
 				hits.append({"kind": "bar", "distance": d, "rank": d + 0.06, "target": handle, "bar": handle})
-	owners.append_array([ui_overlay, virtual_keyboard])
+	# Screens others share: the pointer stops on them (nothing is sent to our
+	# PC), and their bar moves them, here only.
+	var remote: Array = room.remote_panels() if room else []
+	for p in remote:
+		var h: Dictionary = p.ray_to_screen_hit(ray_origin, ray_direction)
+		if h.get("valid", false):
+			hits.append({"kind": "remote", "distance": h.distance})
+	owners.append_array(remote)
+	owners.append_array(room.remote_boards() if room else [])
+	owners.append_array([ui_overlay, virtual_keyboard, whiteboard])
 	for o in owners:
 		var bar: GrabBar = o.get("grab_bar") if is_instance_valid(o) else null
 		var d: float = bar.hit(ray_origin, ray_direction) if bar else -1.0
@@ -563,6 +717,52 @@ func pick(ray_origin: Vector3, ray_direction: Vector3) -> Dictionary:
 func leave_keyboard() -> void:
 	if is_instance_valid(virtual_keyboard):
 		virtual_keyboard.pointer_leave()
+
+## The pointer is not on the whiteboard (any more): end its stroke.
+func leave_whiteboard() -> void:
+	for b in _boards():
+		b.pointer_leave()
+
+## Every whiteboard shown here: ours, then the others' (Room).
+func _boards() -> Array:
+	var out: Array = [whiteboard] if is_instance_valid(whiteboard) and whiteboard.visible else []
+	if room:
+		out.append_array(room.remote_boards())
+	return out
+
+## The boards we may draw on: ours, and the others' that let us.
+func _drawable_boards() -> Array:
+	return _boards().filter(func(b): return b == whiteboard or room.may_draw_on(b))
+
+## Route a pointer ray at the whiteboard (trigger / pinch draws). Returns the
+## hit distance, or -1 on a miss.
+func send_whiteboard_pointer(ray_origin: Vector3, ray_direction: Vector3, pressing: bool) -> float:
+	var nearest: Node3D = null
+	var best := INF
+	for b in _drawable_boards():
+		var hit: Dictionary = b.ray_hit(ray_origin, ray_direction)
+		if not hit.is_empty() and hit.distance < best:
+			best = hit.distance
+			nearest = b
+	for b in _drawable_boards():
+		if b != nearest:
+			b.pointer_leave()
+	return nearest.pointer_ray(ray_origin, ray_direction, pressing) if nearest else -1.0
+
+## A fingertip of hand `who` at `tip` (world) on the keyboard, the menu or
+## a whiteboard we may draw on (hover, press, draw). True while the hand's ray should
+## rest: the tip came within FingerTouch.REST_M of the panel it owns; merely
+## hovering further out (a hand pointing past the keyboard) it points on.
+func finger_touch(who: int, tip: Vector3) -> bool:
+	for surface in [virtual_keyboard, ui_overlay] + _drawable_boards():
+		if is_instance_valid(surface) and surface.touch(who, tip):
+			return surface.finger_rests()
+	return false
+
+## Show/hide the whiteboard (the menu, or B on desktop).
+func toggle_whiteboard() -> void:
+	if is_instance_valid(whiteboard):
+		whiteboard.toggle_visibility()
 
 func get_ui_hit_from_ray(ray_origin: Vector3, ray_direction: Vector3) -> Dictionary:
 	if ui_overlay and ui_overlay.has_method("ray_to_overlay_hit"):
@@ -704,6 +904,8 @@ func _is_linked(panel: Node3D) -> bool:
 ## the ones snapped to it (and to those, and so on) and, for a "Move together"
 ## screen, the other linked ones. The screen it is snapped to stays behind.
 func drag_group_for(panel: Node3D) -> Array:
+	if not screen_panels.has(panel):
+		return []  # a screen someone shares: it moves alone
 	var ids := [int(panel.get_meta("monitor_id", -1))]
 	if _is_linked(panel):
 		ids.append_array(_linked.keys().filter(func(k): return _linked[k]))
@@ -773,7 +975,7 @@ func _rename_snaps(old_id: int, new_id: int) -> void:
 
 ## False while the layout is locked (the menu and keyboard still move).
 func can_move_panel(_panel: Node3D) -> bool:
-	return not lock_layout
+	return not lock_layout or _panel.get_parent() is Whiteboard
 
 ## Where `panel` would land if released now: { panel: the neighbour, side:
 ## ScreenPanel.Side, xform: world transform } beside the nearest free side of
@@ -823,6 +1025,8 @@ func _update_snap_preview() -> void:
 ## else it follows nobody. What follows it moves with it. "Move together" is
 ## not touched. Called before on_layout_changed().
 func on_panel_drag_ended(panel: Node3D) -> void:
+	if not screen_panels.has(panel):
+		return
 	var target := snap_target_for(panel)
 	_snap_pick = {}
 	if _snap_frame:
@@ -870,6 +1074,7 @@ func _init_ui_overlay() -> void:
 	ui_overlay.arrange_requested.connect(arrange_panels)
 	ui_overlay.recenter_requested.connect(recenter_workspace)
 	ui_overlay.keyboard_toggle_requested.connect(toggle_virtual_keyboard)
+	ui_overlay.whiteboard_toggle_requested.connect(toggle_whiteboard)
 	ui_overlay.screen_curvature_changed.connect(_on_overlay_screen_curvature_changed)
 	ui_overlay.look_changed.connect(_on_overlay_look_changed)
 	ui_overlay.stream_settings_changed.connect(_on_overlay_stream_settings_changed)
@@ -907,10 +1112,15 @@ func _init_ui_overlay() -> void:
 		compositor_layers = on
 		_apply_visual_settings_to_all_panels()
 		_save_config())
+	ui_overlay.passthrough_hands_toggled.connect(func(on: bool):
+		passthrough_hands = on
+		_apply_hand_mask()
+		_save_config())
 
 	ui_overlay.set_host_address(host_ip, host_tcp_port, host_udp_port)
 	ui_overlay.set_screen_curvature(curved_screen_enabled, curved_screen_amount)
 	ui_overlay.set_look("passthrough" if passthrough_enabled else look, _is_passthrough_supported())
+	ui_overlay.set_passthrough_hands(passthrough_hands)
 	ui_overlay.set_stream_settings(stream_codec, stream_bitrate_kbps,
 		stream_jpeg_quality, stream_res_percent, stream_fps)
 	ui_overlay.set_input_settings(control_enabled, haptics_enabled)
@@ -918,6 +1128,249 @@ func _init_ui_overlay() -> void:
 	ui_overlay.set_linked_monitors(_linked.keys().filter(func(k): return _linked[k]))
 	ui_overlay.set_pointer_settings(pointer_hand, ray_angle_deg, screens_face_me)
 	ui_overlay.set_compositor_layers(compositor_layers, true)
+	ui_overlay.room_open_requested.connect(func():
+		ui_overlay.set_notice("")
+		room.open(_room_port, _cmdline_room_pin))
+	ui_overlay.room_join_requested.connect(func(ip: String, port: int, pin: int):
+		ui_overlay.set_notice("")
+		_room_address = ip
+		_save_config()
+		room.join_any(ip, port, pin))
+	ui_overlay.room_hand_toggled.connect(func(up: bool): room.raise_hand(up))
+	ui_overlay.room_leave_requested.connect(func(): room.leave())
+	ui_overlay.room_seat_requested.connect(back_to_seat)
+	ui_overlay.room_permission_changed.connect(func(id: int, what: String, on: bool):
+		room.set_pref(id, what, on))
+	ui_overlay.room_mic_toggled.connect(func(on: bool):
+		_room_mic = on
+		room.set_mic(on)
+		_save_config())
+	ui_overlay.room_share_toggled.connect(func(on: bool):
+		share_screens = on
+		_update_share()
+		_on_room_changed())
+	ui_overlay.set_room_defaults(_room_address, _room_port)
+
+# ---------------------------------------------------------------------------
+# Moving through the room
+# ---------------------------------------------------------------------------
+
+## Moving carries the tracking origin (XROrigin3D) through the world: the
+## screens, the menu, the whiteboard and the others in a room stay where they
+## are, and we go to them. The left stick walks and the right one turns
+## (vr_input.gd); a pinch on empty space pulls us along (hand_input.gd).
+const WALK_SPEED := 1.6     ## m/s with the stick all the way
+const TURN_STEP_DEG := 30.0
+const PULL_GAIN := 2.0      ## metres moved per metre the hand pulls
+
+## Whether the sticks and a pinch in the air move us: only in a room, where
+## there is somewhere to go and "Back to my seat". Leaving the room takes us
+## back to it (_on_room_changed), so our own screens are where we left them.
+func can_move() -> bool:
+	return room != null and room.state == Room.State.IN
+
+## Walk along the floor, where we look: stick up = forward.
+func walk(stick: Vector2, delta: float) -> void:
+	var fwd := -xr_camera.global_basis.z
+	var right := xr_camera.global_basis.x
+	fwd.y = 0.0
+	right.y = 0.0
+	if fwd.length_squared() < 0.0001 or right.length_squared() < 0.0001:
+		return
+	xr_origin.global_position += (fwd.normalized() * stick.y + right.normalized() * stick.x) \
+		* WALK_SPEED * delta
+
+## Turn on the spot, about the head, one step: dir +1 to the right.
+func turn(dir: int) -> void:
+	var pivot := xr_camera.global_position
+	var rot := Basis(Vector3.UP, -dir * deg_to_rad(TURN_STEP_DEG))
+	var t := xr_origin.global_transform
+	xr_origin.global_transform = Transform3D(rot * t.basis, pivot + rot * (t.origin - pivot))
+
+## A hand pulling the room: it went from `before` to `now`, both in tracking
+## space (XROrigin3D's own), so the origin moving does not feed back.
+func pull(before: Vector3, now: Vector3) -> void:
+	var d := xr_origin.global_basis * (now - before)
+	d.y = 0.0
+	xr_origin.global_position -= d * PULL_GAIN
+
+## Back where we started (the menu's "Back to my seat").
+func back_to_seat() -> void:
+	xr_origin.global_transform = Transform3D.IDENTITY
+
+# ---------------------------------------------------------------------------
+# Multiplayer room
+# ---------------------------------------------------------------------------
+
+func _init_room() -> void:
+	room = Room.new()
+	room.name = "Room"  # the same path on every headset: the room's RPCs need it
+	room.port = _room_port
+	room.mic_on = _room_mic
+	room.voice_from = _cmdline_voice
+	room.open_board = _cmdline_board_open
+	room.my_name = _person_name()
+	room.setup(xr_origin, xr_camera, left_controller, right_controller)
+	room.board = whiteboard
+	add_child(room)
+	room.changed.connect(_on_room_changed)
+	room.watch_revoked.connect(func(_id: int): _rotate_watch_code())
+	room.rooms_found.connect(func(rooms: Array): ui_overlay.set_found_rooms(rooms))
+	whiteboard.ink.connect(room.queue_ink)
+	if _cmdline_board:
+		whiteboard.set_shown.call_deferred(true)
+		_draw_test_line.call_deferred(whiteboard)
+	if _cmdline_draw_remote:
+		_draw_on_remote_board.call_deferred()
+	if _cmdline_room == "open":
+		room.open(_room_port, _cmdline_room_pin)
+	elif _cmdline_room.begins_with("web:"):
+		room.join_web(_cmdline_room.trim_prefix("web:"), _room_port, _cmdline_room_pin)
+	elif _cmdline_room.is_valid_ip_address():
+		room.join(_cmdline_room, _room_port, _cmdline_room_pin)
+
+## What the room calls us: --im2-name, else the PC's name, else the headset's.
+func _person_name() -> String:
+	if not _cmdline_name.is_empty():
+		return _cmdline_name
+	if not _last_host_name.is_empty():
+		return _last_host_name
+	var model := OS.get_model_name()
+	return model if not model.is_empty() and model != "GenericDevice" else "Someone"
+
+var _was_in_room := false
+
+func _on_room_changed() -> void:
+	if not room:
+		return
+	var in_room := room.state == Room.State.IN
+	if _was_in_room and not in_room:
+		back_to_seat()
+	_was_in_room = in_room
+	if world:
+		world.set_in_web_room(room.web != null and in_room)
+	_update_share()
+	if not ui_overlay:
+		return
+	ui_overlay.set_room(_room_view())
+	if room.notice != _room_notice:
+		_room_notice = room.notice
+		if not _room_notice.is_empty():
+			ui_overlay.set_notice(_room_notice)
+
+func _room_view() -> Dictionary:
+	return {"state": room.state, "web": room.web != null, "hand": room.hand_is_up(), "host": room.host_id() == room.my_id(), "address": room.address, "pin": room.pin,
+		"people": room.people(), "mic": room.mic_on, "share": share_screens,
+		"pc": current_state == State.CONNECTED or current_state == State.STREAMING}
+
+## Share this PC's screens while the switch is on, we are in a room and the
+## PC is connected: a fresh code to the host first; the room hears where to
+## watch from once the host has it (_on_latency_response).
+func _update_share() -> void:
+	if not room or not network_client:
+		return
+	var connected := current_state == State.CONNECTED or current_state == State.STREAMING
+	var want := share_screens and connected and room.state == Room.State.IN
+	if want and _watch_code == 0:
+		_watch_code = Room.random_code()
+		network_client.send_watch_code(_watch_code)
+		_watch_probe = _probe_id + 1
+		_latency_timer = LATENCY_INTERVAL  # that probe goes out now
+	elif not want and _watch_code != 0:
+		if connected:
+			network_client.send_watch_code(0)
+		_watch_code = 0
+		_watch_probe = -1
+		room.set_share({})
+		room.set_screens([])
+
+## Someone who knows our watch code should not watch any more (they left, or
+## lost "Sees my screens"): the room forgets where to watch (the others stop
+## at once instead of trying the old code), and the PC gets a new code, which
+## drops every watcher; the room hears the new one once the host has it, and
+## only those who may watch get it (Room._profile_for()).
+func _rotate_watch_code() -> void:
+	if _watch_code == 0:
+		return
+	room.set_share({})
+	_watch_code = 0
+	_watch_probe = -1
+	_update_share()
+
+## The host has our code: tell the room where to watch from. The PC's network
+## address, as we reach it or as it says in HELLO_ACK (over the USB cable we
+## reach it at 127.0.0.1, which others cannot).
+func _announce_share() -> void:
+	var ip := _lan_ip
+	if not ip.is_valid_ip_address():
+		ip = network_client.lan_address
+	if not ip.is_valid_ip_address() and not host_ip.begins_with("127."):
+		ip = host_ip
+	if not ip.is_valid_ip_address():
+		ui_overlay.set_notice("Your screens cannot be shared: the PC did not say its network address.")
+		return
+	if not Participant.watchable_ip(ip):  # the others would not connect there
+		ui_overlay.set_notice("Your screens cannot be shared: the PC's address %s is not on a local network or a VPN." % ip)
+		return
+	# With the PC's certificate: whoever watches connects pinned to it.
+	var share := {"ip": ip, "port": host_tcp_port, "code": _watch_code}
+	if not network_client.host_cert.is_empty():
+		share.cert = network_client.host_cert
+	room.set_share(share)
+	_room_screens_s = 1.0
+
+func _update_room(delta: float) -> void:
+	if not room:
+		return
+	room.look_for_rooms(ui_overlay.is_shown() and ui_overlay.showing_room_tab())
+	room.floor_y = world.floor_y()
+	if room.web_place:
+		room.web_place.set_ground_shown(not passthrough_enabled)
+	if room.state != Room.State.IN:
+		return
+	# Where the whiteboard and the shared screens hang, twice a second (the
+	# room only sends changes).
+	_room_screens_s += delta
+	if _room_screens_s < 0.5:
+		return
+	_room_screens_s = 0.0
+	room.set_board({"on": whiteboard.visible, "x": _in_room_frame(whiteboard),
+		"w": snappedf(whiteboard.panel_width, 0.001)})
+	if not room.sharing():
+		return
+	var curve := curved_screen_amount if curved_screen_enabled else 0.0
+	var screens := []
+	for p in _live_panels():
+		screens.append({"id": int(p.get_meta("monitor_id", -1)), "x": _in_room_frame(p),
+			"w": snappedf(p.panel_width, 0.001), "c": curve})
+	room.set_screens(screens)
+
+## Where `node` is in the room frame (not the origin: we walk), as the 12
+## numbers the room sends: basis columns, then the origin.
+func _in_room_frame(node: Node3D) -> Array:
+	var t: Transform3D = room.global_transform.affine_inverse() * node.global_transform
+	var b := t.basis
+	return [b.x.x, b.x.y, b.x.z, b.y.x, b.y.y, b.y.z, b.z.x, b.z.y, b.z.z,
+		t.origin.x, t.origin.y, t.origin.z].map(func(v: float): return snappedf(v, 0.001))
+
+## --im2-board / --im2-draw-remote: a diagonal on `board`, as a pointer draws it.
+func _draw_test_line(board: Whiteboard) -> void:
+	await get_tree().process_frame
+	var n := board.global_basis.z
+	for i in 21:
+		var at := board.to_global(board.local_point(0.2 + 0.03 * i, 0.3 + 0.02 * i))
+		board.pointer_ray(at + n * 0.3, -n, true)
+		await get_tree().process_frame
+	board.pointer_leave()
+
+func _draw_on_remote_board() -> void:
+	while true:
+		for b in room.remote_boards():
+			if room.may_draw_on(b):
+				print("[Immersive-2][TEST] drawing on someone else's whiteboard")
+				_draw_test_line(b)
+				return
+		await get_tree().create_timer(0.5).timeout
 
 func _show_overlay() -> void:
 	if ui_overlay and not ui_overlay.is_shown():
@@ -1149,6 +1602,7 @@ func _on_handshake_accepted(host_name: String, host_flags: int = 0) -> void:
 	if not host_name.is_empty():
 		_host_name = host_name
 		_last_host_name = host_name
+		room.set_display_name(_person_name())
 	if not host_ip.begins_with("127."):
 		_lan_ip = host_ip
 	var pin := int(_pins.get("pending", 0))
@@ -1157,24 +1611,55 @@ func _on_handshake_accepted(host_name: String, host_flags: int = 0) -> void:
 		_pins["ip:" + host_ip] = pin
 		if not _host_name.is_empty():
 			_pins["name:" + _host_name] = pin
+	# Its certificate, from now on the only one we accept from it: checked
+	# by this handshake (pinned), or straight off the USB cable, or (a PC
+	# with no PIN) the one it showed.
+	var cert: String = network_client.host_cert
+	if not cert.is_empty():
+		if not _lan_ip.is_empty():
+			_certs["ip:" + _lan_ip] = cert
+		if not _host_name.is_empty():
+			_certs["name:" + _host_name] = cert
+	_candidate = {}
+	_check_identity = false
 	_auto_connect = true
 	_save_config()
 	if ui_overlay:
 		ui_overlay.set_notice("")
 		ui_overlay.hide_pin_prompt()
 	_update_overlay_state()
+	_on_room_changed()  # the share switch can work now
 
 func _on_connection_rejected(reason: int) -> void:
 	var who := _host_name if not _host_name.is_empty() else host_ip
 	match reason:
 		1, 2:
+			var first_contact := _conn_cert.is_empty() and not host_ip.begins_with("127.")
+			var changed: bool = _candidate.get("changed", false)
+			if first_contact and not changed and not _candidate.is_empty() \
+					and (_pin_for_host() > 0 or not _cert_for_host().is_empty()):
+				# We sent no PIN on purpose: now we know the certificate it
+				# goes to. Paired before (a PIN from an older version, which
+				# had no certificates, or the same certificate after a failed
+				# handshake): go on, pinned.
+				_reconnect_timer = RECONNECT_DELAY
+				return
 			# Wrong or missing PIN: ask for it instead of retrying blind.
 			_should_reconnect = false
 			_pins.erase("ip:" + host_ip)
 			_pins.erase("name:" + _host_name)
 			_save_config()
+			var cert := _conn_cert if not _conn_cert.is_empty() else str(_candidate.get("cert", ""))
+			print("[Immersive-2] asking for %s's PIN (its code: %s%s)" % [who,
+				NetworkClient.fingerprint(cert), ", changed since pairing" if changed else ""])
 			if ui_overlay:
-				ui_overlay.show_pin_prompt(2 if reason == 2 else 1, who)
+				ui_overlay.show_pin_prompt(2 if reason == 2 else 1, who,
+					NetworkClient.fingerprint(cert), changed)
+		5:
+			_should_reconnect = false
+			if ui_overlay:
+				ui_overlay.set_notice("%s only takes encrypted connections. Update Immersive-2 on this headset." % who)
+				_show_overlay()
 		3:
 			if ui_overlay:
 				ui_overlay.set_notice("%s already has as many headsets as it allows. Trying again…" % who)
@@ -1217,6 +1702,7 @@ func _on_disconnected() -> void:
 	_audio_on = false
 	if was_streaming:
 		_remember_layouts()
+	_on_room_changed()  # the host dropped our watchers with us
 	print("[Immersive-2] Disconnected from host")
 	# Cable pulled (or its host gone): straight back to Wi-Fi, and give the
 	# cable a moment before trying it again.
@@ -1395,7 +1881,7 @@ func _on_video_frame(monitor_id: int, frame_data: PackedByteArray, width: int, h
 	if _decoders.has(monitor_id):
 		var dec: VideoDecoder = _decoders[monitor_id]
 		if _awaiting_idr.get(monitor_id, false):
-			if not _is_keyframe(frame_data, dec._codec):
+			if not VideoDecoder.is_keyframe(frame_data, dec._codec):
 				# The stream's first IDR can reach us before its STREAM_START
 				# was handled (UDP overtakes TCP) and the host sends no
 				# periodic IDR any more: ask for one, or the screen stays
@@ -1405,8 +1891,18 @@ func _on_video_frame(monitor_id: int, frame_data: PackedByteArray, width: int, h
 				_request_keyframe(monitor_id, 1000)
 				return
 			_awaiting_idr.erase(monitor_id)
-		if not dec.submit(frame_data):
-			_request_keyframe(monitor_id)  # the decoder dropped it
+		if dec.submit(frame_data):
+			_decoder_fails.erase(monitor_id)
+			return
+		_request_keyframe(monitor_id)  # the decoder dropped it
+		_decoder_fails[monitor_id] = int(_decoder_fails.get(monitor_id, 0)) + 1
+		if _decoder_fails[monitor_id] >= DECODER_FAILS_MAX and _stream_info.has(monitor_id):
+			# It takes nothing any more (Android can reclaim a codec while the
+			# headset sleeps): a new one, from the next keyframe.
+			print("[Immersive-2] the decoder of monitor %d is stuck, opening another" % monitor_id)
+			var info: Dictionary = _stream_info[monitor_id]
+			_on_stream_started(monitor_id, info.w, info.h, info.codec)
+			_request_keyframe(monitor_id)
 		return
 
 	# Software MJPEG path (PC / iOS / web): hand the JPEG to the threaded decoder;
@@ -1481,6 +1977,11 @@ func _handle_debug_capture(delta: float) -> void:
 		[_debug_capture_count, str(saved), current_state, _decoders.size(), " ".join(sw_stats)])
 	# One line per panel with its centre pixel, so host/tools/e2e_test.py can
 	# check each monitor's decoded image landed on that monitor's panel.
+	if room:
+		for line in room.debug_lines():
+			print(line)
+		if whiteboard.visible:
+			print("[Immersive-2][TEST] my board strokes=%d" % whiteboard.stroke_count())
 	for mid in active_monitor_ids:
 		var panel := _find_panel_for_monitor(mid)
 		if panel and panel.screen_image and not panel.screen_image.is_empty():
@@ -1497,6 +1998,10 @@ func _close_decoder(monitor_id: int) -> void:
 		_sw_decoders[monitor_id].close()
 		_sw_decoders.erase(monitor_id)
 	_awaiting_idr.erase(monitor_id)
+	_decoder_fails.erase(monitor_id)
+
+func _exit_tree() -> void:
+	_close_all_decoders()
 
 func _close_all_decoders() -> void:
 	for monitor_id in _decoders.keys():
@@ -1506,37 +2011,15 @@ func _close_all_decoders() -> void:
 		_sw_decoders[monitor_id].close()
 	_sw_decoders.clear()
 	_awaiting_idr.clear()
+	_decoder_fails.clear()
 	_stream_info.clear()
 
-## Each frame: drive both decoder kinds onto their panels.
-##   - Hardware (ExternalTexture): wire the OES texture to the panel once, then
-##     schedule the render-thread updateTexImage.
-##   - Software (MJPEG): poll the threaded decoder for a freshly decoded image and
-##     upload it to the panel.
+## Each frame: both decoder kinds onto their panels (VideoDecoder.show_on).
 func _update_decoders() -> void:
 	for monitor_id in _decoders:
-		var dec: VideoDecoder = _decoders[monitor_id]
-		if not dec.is_open() or not dec.has_external_texture():
-			continue
-		var panel := _find_panel_for_monitor(monitor_id)
-		if panel == null:
-			continue
-		if not panel.is_using_external_texture():
-			panel.set_external_texture(dec.get_external_texture(), dec.get_width(), dec.get_height())
-		var mat := panel.material_override
-		if mat is ShaderMaterial:
-			dec.schedule_update(mat as ShaderMaterial, panel.get_layer_material())
-
+		VideoDecoder.show_on(_decoders[monitor_id], _find_panel_for_monitor(monitor_id))
 	for monitor_id in _sw_decoders:
-		var sw: SoftwareVideoDecoder = _sw_decoders[monitor_id]
-		if not sw.is_open():
-			continue
-		var img := sw.get_decoded_image()
-		if img == null:
-			continue
-		var panel := _find_panel_for_monitor(monitor_id)
-		if panel:
-			panel.update_decoded_image(img)
+		VideoDecoder.show_on(_sw_decoders[monitor_id], _find_panel_for_monitor(monitor_id))
 
 ## Return the screen panel currently assigned to monitor_id, or null.
 func _find_panel_for_monitor(monitor_id: int) -> MeshInstance3D:
@@ -1544,27 +2027,6 @@ func _find_panel_for_monitor(monitor_id: int) -> MeshInstance3D:
 		if is_instance_valid(panel) and int(panel.get_meta("monitor_id", -1)) == monitor_id:
 			return panel
 	return null
-
-## Detect whether data begins with an IDR / intra NAL unit (Annex-B).
-func _is_keyframe(data: PackedByteArray, codec: int) -> bool:
-	var size := data.size()
-	if size < 5:
-		return false
-	var i := 0
-	while i < size - 3:
-		if data[i] == 0 and data[i + 1] == 0 and data[i + 2] == 1:
-			var nal_byte := data[i + 3]
-			if codec == 0:  # H.264: NAL type 5 = IDR
-				if (nal_byte & 0x1f) == 5:
-					return true
-			elif codec == 1:  # HEVC: NAL types 16-23 = IDR/BLA/CRA
-				var nal_type := (nal_byte >> 1) & 0x3f
-				if nal_type >= 16 and nal_type <= 23:
-					return true
-			i += 3
-		else:
-			i += 1
-	return codec == 3  # AV1: assume keyframe (OBU detection complex)
 
 ## The host streams a codec we cannot decode here. Ask for the best codec we
 ## CAN decode: H.264 if the MediaCodec plugin is present (e.g. AV1 stream on
@@ -1592,7 +2054,8 @@ func _on_audio_stream_started(_sample_rate: int, _channels: int, audio_port: int
 		add_child(audio_receiver)
 	# USB mode: packets come on TCP (audio_packet_received); bind an ephemeral
 	# port rather than the real one, which nothing will ever send to.
-	_audio_on = audio_receiver.start(host_ip, 0 if _use_tcp_media() else audio_port)
+	_audio_on = audio_receiver.start(host_ip, 0 if _use_tcp_media() else audio_port,
+		network_client.media_key)
 
 func _on_audio_stream_stopped() -> void:
 	if audio_receiver:
@@ -1600,6 +2063,9 @@ func _on_audio_stream_stopped() -> void:
 	_audio_on = false
 
 func _on_latency_response(probe_id: int, _client_ts: int) -> void:
+	if _watch_code != 0 and _watch_probe >= 0 and probe_id >= _watch_probe:
+		_watch_probe = -1
+		_announce_share()
 	if probe_id != _probe_id:
 		return
 	_latency_ms = float(Time.get_ticks_usec() - _probe_sent_us) / 1000.0
@@ -1866,6 +2332,8 @@ func _input(event: InputEvent) -> void:
 			toggle_ui_overlay()
 		KEY_K:
 			toggle_virtual_keyboard()
+		KEY_B:
+			toggle_whiteboard()
 		KEY_ESCAPE:
 			get_tree().quit()
 
@@ -1960,6 +2428,17 @@ func _apply_passthrough_settings() -> void:
 		world.set_passthrough(passthrough_enabled)
 	if ui_overlay:
 		ui_overlay.set_look("passthrough" if passthrough_enabled else look, supported)
+	_apply_hand_mask()
+
+## Screens and panels hide the real hands in passthrough: each marks its
+## pixels in the stencil (hand_mask.gdshader) so the hands are drawn there.
+func _apply_hand_mask() -> void:
+	if _hand_mask == null:
+		_hand_mask = ShaderMaterial.new()
+		_hand_mask.shader = preload("res://shaders/hand_mask.gdshader")
+		_hand_mask.render_priority = -2  # before the hands (hand_input.gd)
+	get_tree().call_group(&"covers_hands", &"set_material_overlay",
+		_hand_mask if passthrough_enabled and passthrough_hands else null)
 
 # ---------------------------------------------------------------------------
 # Config persistence (this script is the only writer)
@@ -1981,9 +2460,11 @@ func _save_config() -> void:
 	var pins := _pins.duplicate()
 	pins.erase("pending")
 	cfg.set_value("pairing", "pins", pins)
+	cfg.set_value("pairing", "certs", _certs)
 	cfg.set_value("display", "curved_enabled", curved_screen_enabled)
 	cfg.set_value("display", "curved_amount", curved_screen_amount)
 	cfg.set_value("display", "passthrough_enabled", passthrough_enabled)
+	cfg.set_value("display", "passthrough_hands", passthrough_hands)
 	cfg.set_value("display", "look", look)
 	cfg.set_value("display", "compositor_layers", compositor_layers)
 	cfg.set_value("input", "control", control_enabled)
@@ -2000,6 +2481,8 @@ func _save_config() -> void:
 	cfg.set_value("stream", "fps", stream_fps)
 	cfg.set_value("virtual", "width", virtual_size.x)
 	cfg.set_value("virtual", "height", virtual_size.y)
+	cfg.set_value("room", "address", _room_address)
+	cfg.set_value("room", "mic", _room_mic)
 	cfg.save(CONFIG_PATH)
 
 ## Best codec this device can actually decode, preferring hardware.
@@ -2037,10 +2520,12 @@ func _load_config() -> void:
 		_last_host_name = cfg.get_value("network", "last_host_name", "")
 		_auto_connect = cfg.get_value("network", "auto_connect", false)
 		_pins = cfg.get_value("pairing", "pins", {})
+		_certs = cfg.get_value("pairing", "certs", {})
 		curved_screen_enabled = cfg.get_value("display", "curved_enabled", true)
 		# Curvature used to be a 0-0.5 texture warp; it is now 0-1 of a real arc.
 		curved_screen_amount = clamp(float(cfg.get_value("display", "curved_amount", 0.5)), 0.0, 1.0)
 		passthrough_enabled = cfg.get_value("display", "passthrough_enabled", false)
+		passthrough_hands = cfg.get_value("display", "passthrough_hands", true)
 		look = cfg.get_value("display", "look", "night")
 		compositor_layers = cfg.get_value("display", "compositor_layers", false)
 		control_enabled = cfg.get_value("input", "control", true)
@@ -2057,6 +2542,8 @@ func _load_config() -> void:
 		stream_res_percent = cfg.get_value("stream", "res_percent", 100)
 		stream_fps = cfg.get_value("stream", "fps", 0)
 		virtual_size = Vector2i(cfg.get_value("virtual", "width", 1920), cfg.get_value("virtual", "height", 1080))
+		_room_address = str(cfg.get_value("room", "address", ""))
+		_room_mic = cfg.get_value("room", "mic", true) != false
 		# Test harness (see _autoconnect_on_start docs). Writable over adb run-as.
 		_autoconnect_on_start = cfg.get_value("test", "autoconnect", false)
 		_debug_capture = cfg.get_value("test", "debug_capture", false)
@@ -2072,7 +2559,12 @@ func _load_config() -> void:
 ## --im2-usb-port=N (the USB tunnel is 127.0.0.1:N: automatic USB on desktop),
 ## --im2-monitors=0,1,2 (monitors to stream once connected),
 ## --im2-pin=NNNNNN (pairing PIN for that host),
-## --im2-virtual=WxH (ask the host for a virtual screen once connected).
+## --im2-virtual=WxH (ask the host for a virtual screen once connected),
+## --im2-room=open|IP|web:IP (open / join a room, join a web room), --im2-room-port=N, --im2-room-pin=N,
+## --im2-name=NAME (in the room), --im2-share (share the screens there),
+## --im2-tone (a tone instead of the microphone), --im2-no-mic (nothing),
+## --im2-board (show the whiteboard and draw a line on it), --im2-board-open
+## (whoever joins may draw on it), --im2-draw-remote (draw on someone else's).
 func _apply_cmdline_overrides() -> void:
 	var args := OS.get_cmdline_args()
 	args.append_array(OS.get_cmdline_user_args())
@@ -2099,6 +2591,27 @@ func _apply_cmdline_overrides() -> void:
 			_cmdline_monitors = Array(arg.get_slice("=", 1).split_floats(",")).map(func(v): return int(v))
 		elif arg.begins_with("--im2-pin="):
 			pin = int(arg.get_slice("=", 1))
+		elif arg.begins_with("--im2-room="):
+			_cmdline_room = arg.get_slice("=", 1)
+			_ephemeral = true
+		elif arg.begins_with("--im2-room-port="):
+			_room_port = int(arg.get_slice("=", 1))
+		elif arg.begins_with("--im2-room-pin="):
+			_cmdline_room_pin = int(arg.get_slice("=", 1))
+		elif arg.begins_with("--im2-name="):
+			_cmdline_name = arg.get_slice("=", 1)
+		elif arg == "--im2-share":
+			share_screens = true
+		elif arg == "--im2-tone":
+			_cmdline_voice = "tone"
+		elif arg == "--im2-no-mic":
+			_cmdline_voice = ""
+		elif arg == "--im2-board":
+			_cmdline_board = true
+		elif arg == "--im2-board-open":
+			_cmdline_board_open = true
+		elif arg == "--im2-draw-remote":
+			_cmdline_draw_remote = true
 		elif arg.begins_with("--im2-virtual="):
 			var wh := arg.get_slice("=", 1).split("x")
 			if wh.size() == 2:

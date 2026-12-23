@@ -256,8 +256,14 @@
         if (decoder.state !== 'configured') return;
 
         // Don't let the queue build up latency: under backpressure, skip delta
-        // frames and wait for the next keyframe to resync.
-        if (decoder.decodeQueueSize > 4 && !isKey) return;
+        // frames until a keyframe (asked for: the host sends none by itself);
+        // the ones in between build on what was skipped and would smear.
+        if (isKey) this.waitKey = false;
+        else if (decoder.decodeQueueSize > 4) this.waitKey = true;
+        if (this.waitKey) {
+          if (decoder.decodeQueueSize <= 4) im2Input.askKeyframe();
+          return;
+        }
 
         try {
           decoder.decode(new EncodedVideoChunk({
@@ -380,6 +386,10 @@
         this.send({ t: 'm', u: this.pointer.u, v: this.pointer.v, b: this.pointer.b });
       },
 
+      askKeyframe: function () {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send('{"t":"i"}');
+      },
+
       key: function (vk, pressed) {
         this.send({ t: 'k', vk: vk, p: pressed ? 1 : 0 }, true);
       },
@@ -435,6 +445,21 @@
       if (im2Input.pointer.b) im2Input.buttons(0);
     });
 
+    // Same when the session ends, or the system menu covers it mid-press.
+    const releaseButtons = function () {
+      if (im2Input.pointer.b) im2Input.buttons(0);
+    };
+    window.addEventListener('DOMContentLoaded', function () {
+      const scene = document.querySelector('a-scene');
+      scene.addEventListener('exit-vr', releaseButtons);
+      scene.addEventListener('enter-vr', function () {
+        const session = scene.xrSession;
+        if (session) session.addEventListener('visibilitychange', function () {
+          if (session.visibilityState !== 'visible') releaseButtons();
+        });
+      });
+    });
+
     // The last controller whose trigger (or pinch) was pressed drives the
     // pointer; the other one hides its ray.
     let activeHand = null;
@@ -468,6 +493,9 @@
         };
         this.el.addEventListener('triggerdown', press);
         this.el.addEventListener('triggerup', release);
+        this.el.addEventListener('controllerdisconnected', function () {
+          if (activeHand === self) release();
+        });
         this.el.addEventListener('pinchstarted', press);
         this.el.addEventListener('pinchended', release);
         this.el.addEventListener('gripdown', function () {
