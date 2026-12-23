@@ -33,7 +33,15 @@ const VOICE_CUSHION := 960
 ## of the left and right hands. Flag bit 0 / 1: that hand is tracked.
 const POSE_FLOATS := 22
 const POSE_LIMIT_M := 50.0
+## Screens of one person shown at most, and the widest one (a web room's cloth).
+const MAX_SCREENS := 8
+const WIDEST := 7.0
 const CODEC_NAMES := {0: "H.264", 1: "HEVC", 2: "MJPEG", 3: "AV1"}
+
+## The cloaks' dyes and what the hats are made of ("": the cloak's cloth), as
+## era.js has them.
+const DYES := ["8c4a3a", "b08d3e", "3f6274", "5a4433", "7c8a5a", "3b4240", "cfc8b0", "b0785a"]
+const HAT_TINTS := ["c9ae78", "3b4240", "a5614c", "6d5844", "", "43342a"]
 
 var peer_id := 0
 var display_name := "…"
@@ -79,6 +87,23 @@ var _board: Whiteboard = null
 var _board_info := {}
 ## What we drew on their board (they let us), not yet sent to them.
 var _guest_ink: Array = []
+## Monitor id -> its size: screens that come through a web room as pictures
+## (web_frame()), not from their PC.
+var _web := {}
+## In a web room everyone wears a cloak and a hat (web/room/public/era.js):
+## which ones, whether their hand is up, and whether they lost the connection.
+var hat := -1
+var dye := 0
+var hand_up := false
+var away := false
+var task := ""
+## -1 / 0 / 1: their side of the question on the floor (web rooms).
+var stance := 0
+var _cloak: MeshInstance3D = null
+var _web_head: MeshInstance3D = null
+var _web_hat: MeshInstance3D = null
+var _shadow: MeshInstance3D = null
+var _call := 0.0           ## how far their shadow has grown, 0..1
 ## What we see and hear of them (Room.pref(), the menu's Permissions page).
 var see_board := true
 var see_screens := true
@@ -135,8 +160,11 @@ func set_profile(p: Dictionary) -> void:
 		display_name = "Someone"
 	var mic = p.get("mic", true)
 	mic_on = mic if typeof(mic) == TYPE_BOOL else true
-	if _label:
-		_label.text = display_name
+	task = str(p.get("task", "")).strip_edges().left(80)
+	stance = clampi(int(_num(p.get("stance"), 0.0)), -1, 1)
+	if p.has("hat"):
+		_dress(int(_num(p.get("hat"), 0.0)), int(_num(p.get("dye"), 0.0)))
+	_name_label()
 	var share := {}
 	var s = p.get("share", {})
 	if typeof(s) == TYPE_DICTIONARY and watchable_ip(str(s.get("ip", ""))):
@@ -165,7 +193,10 @@ func set_profile(p: Dictionary) -> void:
 			if t == null:
 				continue
 			_layouts[int(_num(sc.get("id"), -1.0))] = {"xform": t,
-				"w": clampf(_num(sc.get("w"), 1.6), 0.4, 4.0), "curve": clampf(_num(sc.get("c"), 0.0), 0.0, 1.0)}
+				"w": clampf(_num(sc.get("w"), 1.6), 0.4, WIDEST), "curve": clampf(_num(sc.get("c"), 0.0), 0.0, 1.0)}
+	for mid in _web.keys():
+		if not _layouts.has(mid):
+			_drop_screen(mid)  # they stopped sharing it
 	_place_screens()
 
 ## Whether a PC to watch may be at `ip` (from the network: anyone in the room
@@ -208,7 +239,7 @@ func _place_board(b: Variant) -> void:
 ## back to nobody, it is on our copy already.
 func apply_ink(inked: Array) -> void:
 	_ensure_board()
-	var me := multiplayer.get_unique_id()
+	var me := _my_id()
 	for pair in inked:
 		if typeof(pair) == TYPE_ARRAY and pair.size() == 2 and typeof(pair[0]) == TYPE_INT and pair[0] != me:
 			_board.apply_ink(pair[1], pair[0])
@@ -237,14 +268,19 @@ func board_node() -> Whiteboard:
 
 func may_draw() -> bool:
 	var guests = _board_info.get("guests", [])
-	return typeof(guests) == TYPE_ARRAY and guests.has(multiplayer.get_unique_id())
+	return typeof(guests) == TYPE_ARRAY and guests.has(_my_id())
+
+## Our own id in the room.
+func _my_id() -> int:
+	var r := get_parent() as Room
+	return r.my_id() if r else multiplayer.get_unique_id()
 
 func _ensure_board() -> void:
 	if _board == null:
 		_board = Whiteboard.new()
 		_board.name = "Board"
 		# What we draw here is ours under our peer id, as the owner replays it.
-		_board.local_author = multiplayer.get_unique_id()
+		_board.local_author = _my_id()
 		add_child(_board)
 		# What we draw on it (when they let us: main.gd only lets the pointer
 		# draw then) goes to them.
@@ -360,10 +396,12 @@ func remote_panels() -> Array:
 ## "" (not sharing), "hidden" (we turned them off), "connecting", "live" (n
 ## screens), "refused", "unreachable".
 func watch_state() -> String:
-	if _share.is_empty():
+	if _share.is_empty() and _layouts.is_empty():
 		return ""
 	if not see_screens:
 		return "hidden"
+	if _share.is_empty():  # through the web room
+		return "live" if not _panels.is_empty() else "connecting"
 	if _refused:
 		return "refused"
 	if _net == null:
@@ -410,13 +448,32 @@ func _stop_watching() -> void:
 	for mid in _panels.keys():
 		_drop_screen(mid)
 
+## A picture of a screen someone shares from a browser: [screen, w, h, JPEG]
+## (web/room/public/share.js). Returns whether we took it.
+func web_frame(d: PackedByteArray) -> bool:
+	if not see_screens or d.size() < 8:
+		return false
+	var mid := d[0]
+	var size := Vector2i(d.decode_u16(1), d.decode_u16(3))
+	if not _layouts.has(mid) or size.x < 1 or size.y < 1 or size.x > 8192 or size.y > 8192:
+		return false
+	if _web.get(mid) != size:
+		_web[mid] = size
+		_on_stream_started(mid, size.x, size.y, SoftwareVideoDecoder.CODEC_MJPEG)
+	if _decoders.has(mid):
+		_decoders[mid].submit(d.slice(5))
+	return true
+
 func _on_stream_started(mid: int, w: int, h: int, codec: int) -> void:
+	if not _panels.has(mid) and _panels.size() >= MAX_SCREENS:
+		return
 	_close_decoder(mid)
 	var p: MeshInstance3D = _panels.get(mid)
 	if p == null:
 		p = MeshInstance3D.new()
 		p.script = ScreenPanelScript
 		p.set_meta("monitor_id", mid)
+		p.max_width = WIDEST
 		add_child(p)
 		_panels[mid] = p
 		if _moved.has(mid):
@@ -442,6 +499,7 @@ func _drop_screen(mid: int) -> void:
 			_moved[mid] = _panels[mid].transform
 		_panels[mid].queue_free()
 	_panels.erase(mid)
+	_web.erase(mid)
 
 func _close_decoder(mid: int) -> void:
 	if _decoders.has(mid):
@@ -463,8 +521,11 @@ func _place_screens() -> void:
 		if p.get_meta("curve", -1.0) != l.curve:
 			p.set_meta("curve", l.curve)
 			p.set_curvature(l.curve > 0.001, l.curve)
-		if absf(p.panel_width - l.w) > 0.001:
-			p.set_panel_width(l.w)
+		var w: float = l.w
+		if _web.has(mid):  # a tall window fits its cloth too, as the browsers hang it
+			w = minf(w, w * 0.6 * _web[mid].x / _web[mid].y)
+		if absf(p.panel_width - w) > 0.001:
+			p.set_panel_width(w)
 		if not moved:
 			p.transform = l.xform
 
@@ -554,6 +615,71 @@ func _build_avatar() -> void:
 	add_child(_label)
 	_paint()
 
+func _name_label() -> void:
+	if _label:
+		var bits := [display_name + (" (away)" if away else "")]
+		if hand_up:
+			bits.append("hand up")
+		if not task.is_empty():
+			bits.append(task)
+		_label.text = "\n".join(bits)
+
+## What the room says of them besides their profile.
+func set_presence(is_away: bool, has_hand_up: bool) -> void:
+	if is_away != away or has_hand_up != hand_up:
+		away = is_away
+		hand_up = has_hand_up
+		_name_label()
+
+## The cloak and hat they chose, instead of the headset bust.
+func _dress(new_hat: int, new_dye: int) -> void:
+	new_hat = clampi(new_hat, 0, HAT_TINTS.size() - 1)
+	new_dye = clampi(new_dye, 0, DYES.size() - 1)
+	if not _head or (new_hat == hat and new_dye == dye):
+		return
+	if _cloak == null:
+		for mi in _head.find_children("*", "MeshInstance3D", true, false) + _torso.find_children("*", "MeshInstance3D", true, false):
+			mi.visible = false
+		_cloak = _web_part(self, "cloak")
+		_web_head = _web_part(_head, "head")
+		_web_hat = _web_part(_head, "hat0")
+		_shadow = _web_part(self, "shadow")
+		_label.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
+		_shadow.material_override = WebPlace.material(Color("3d4235"), 0.0)
+		for i in 2:
+			var mitt: MeshInstance3D = _hands[i].get_child(0)
+			mitt.mesh = WebPlace.part("hand")
+			mitt.transform = Transform3D.IDENTITY
+			mitt.remove_meta("role")
+	hat = new_hat
+	dye = new_dye
+	var cloth := Color(DYES[dye])
+	var skin := cloth.lerp(Color("d9c3a0"), 0.72)
+	_web_hat.mesh = WebPlace.part("hat%d" % hat)
+	_cloak.material_override = WebPlace.material(cloth)
+	_web_head.material_override = WebPlace.material(skin)
+	_web_hat.material_override = WebPlace.material(cloth.darkened(0.14) if HAT_TINTS[hat].is_empty() else Color(HAT_TINTS[hat]))
+	for i in 2:
+		_hands[i].get_child(0).material_override = _web_head.material_override
+
+func _web_part(under: Node3D, what: String) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	mi.mesh = WebPlace.part(what)
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	under.add_child(mi)
+	return mi
+
+## The cloak stands on the floor under the head; a raised hand lifts the
+## hat; the shadow reaches further while they are heard.
+func _ease_web(delta: float) -> void:
+	_cloak.transform = Transform3D(Basis(Vector3.UP, _torso_yaw).scaled(Vector3(1.0, maxf(0.55, _head.position.y / 1.55), 1.0)),
+		Vector3(_head.position.x, 0.0, _head.position.z))
+	_web_hat.position.y = lerpf(_web_hat.position.y, 0.14 if hand_up else 0.0, 1.0 - exp(-delta / 0.12))
+	_call = lerpf(_call, 1.0 if is_speaking() else 0.0, 1.0 - exp(-delta / (0.09 if is_speaking() else 0.4)))
+	_shadow.transform = Transform3D(Basis(Vector3.UP, atan2(0.38, 1.5)).scaled_local(Vector3(lerpf(2.4, 6.0, _call), 1.0, 1.0)),
+		Vector3(_head.position.x, 0.02, _head.position.z))
+	_label.position.y += 0.1 + _web_hat.position.y
+
 ## A mesh part; its material is set by _paint() from the role ("skin", "gear", "cloth").
 func _part(mesh: Mesh, role: String) -> MeshInstance3D:
 	var mi := MeshInstance3D.new()
@@ -595,6 +721,8 @@ func _ease_avatar(delta: float) -> void:
 	var turn := Basis(Vector3.UP, _torso_yaw)
 	_torso.transform = Transform3D(turn, _head.position + Vector3(0.0, -0.16, 0.0) + turn * Vector3(0.0, 0.0, 0.05))
 	_label.position = _head.position + Vector3(0.0, 0.24, 0.0)
+	if _cloak:
+		_ease_web(delta)
 	# Brighter while they talk: who is speaking, seen from anywhere.
 	_label.modulate = UiTheme.INK if is_speaking() else Color(UiTheme.INK_2, 0.85)
 

@@ -479,7 +479,8 @@ func _start_drag(thing: Node, by_trigger := false) -> void:
 	_buzz(0.55, 0.04)
 
 func _stop_drag() -> void:
-	LaserDrag.drop(_dragging, main_scene)
+	if is_instance_valid(_dragging):  # its screen may have closed meanwhile
+		LaserDrag.drop(_dragging, main_scene)
 	_dragging = null
 	_drag_by_trigger = false
 

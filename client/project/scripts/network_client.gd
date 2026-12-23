@@ -602,6 +602,9 @@ func _handle_control_message(msg_type: int, payload: PackedByteArray) -> void:
 				var w: int = payload.decode_u16(1)
 				var h: int = payload.decode_u16(3)
 				var codec: int = payload[5]
+				if w < 1 or h < 1 or w > 8192 or h > 8192:
+					push_warning("[Network] STREAM_START with an impossible size %dx%d, ignored" % [w, h])
+					return
 				_stream_size[monitor_id] = Vector2i(w, h)
 				print("[Network] STREAM_START: monitor=%d %dx%d codec=%d" %
 					[monitor_id, w, h, codec])
@@ -679,6 +682,9 @@ func _read_udp_packets() -> void:
 		_on_video_packet(packet)
 	_cleanup_old_frames()
 
+## Datagrams kept for the render thread: a second or so of the highest rate.
+const RX_QUEUE_MAX := 8192
+
 ## Receive (and open, with a media key) UDP video on its own thread.
 func _start_rx() -> void:
 	_stop_rx()
@@ -715,6 +721,8 @@ func _rx_loop(opener: SealOpener) -> void:
 		var run := _rx_run
 		if run:
 			_rx_queue.append_array(batch)
+			if _rx_queue.size() > RX_QUEUE_MAX:
+				_rx_queue.clear()  # nobody takes them (headset asleep): the gap asks for a keyframe
 		_rx_mutex.unlock()
 		if not run:
 			return

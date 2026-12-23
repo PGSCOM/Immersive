@@ -63,6 +63,8 @@ signal room_seat_requested
 ## "screens", "voice") or whether they may draw on our whiteboard ("draw").
 signal room_permission_changed(peer_id: int, what: String, on: bool)
 signal room_mic_toggled(on: bool)
+## Web rooms: ask for the floor.
+signal room_hand_toggled(up: bool)
 ## "Show my screens to the room".
 signal room_share_toggled(on: bool)
 signal passthrough_hands_toggled(enabled: bool)
@@ -254,6 +256,8 @@ var _lbl_room_title: Label
 var _people_list: VBoxContainer
 var _lbl_room_pin: Label
 var _lbl_room_where: Label
+var _chk_hand: CheckButton
+var _lbl_move: Label
 var _chk_mic: CheckButton
 var _chk_share: CheckButton
 var _lbl_share_note: Label
@@ -1951,6 +1955,11 @@ func _build_room_tab(body: VBoxContainer) -> void:
 	_lbl_share_note = _label("", 17, UiTheme.INK_3)
 	_lbl_share_note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	right.add_child(_lbl_share_note)
+	_chk_hand = CheckButton.new()
+	_chk_hand.text = "Raise my hand"
+	_chk_hand.focus_mode = Control.FOCUS_NONE
+	_chk_hand.toggled.connect(func(up): room_hand_toggled.emit(up))
+	right.add_child(_chk_hand)
 	var actions := _hbox(10)
 	right.add_child(actions)
 	var seat := _button("Back to my seat")
@@ -1959,9 +1968,9 @@ func _build_room_tab(body: VBoxContainer) -> void:
 	var leave := _button("Leave room")
 	leave.pressed.connect(func(): room_leave_requested.emit())
 	actions.add_child(leave)
-	var move := _label("Pinch in the air and pull to walk over. Sticks: the left walks, the right turns.", 17, UiTheme.INK_3)
-	move.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	right.add_child(move)
+	_lbl_move = _label("Pinch in the air and pull to walk over. Sticks: the left walks, the right turns.", 17, UiTheme.INK_3)
+	_lbl_move.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	right.add_child(_lbl_move)
 
 func _refresh_room() -> void:
 	if not _room_out:
@@ -1988,11 +1997,19 @@ func _refresh_room() -> void:
 	_lbl_room_pin.text = "%s %s" % [pin.left(3), pin.right(3)]
 	_lbl_room_where.text = "Others find it on this network, or join at %s." % _room.get("address", "") \
 		if not str(_room.get("address", "")).is_empty() else "Others find it on this network."
+	var web: bool = _room.get("web", false)
+	if web:
+		_lbl_room_where.text = "Phones and laptops join by the link their Room button copies."
+	_chk_hand.visible = web
+	_lbl_move.visible = not web  # the hand takes its place: the page has a fixed height
+	_chk_hand.set_pressed_no_signal(_room.get("hand", false))
 	_chk_mic.set_pressed_no_signal(_room.get("mic", true))
 	_chk_share.set_pressed_no_signal(_room.get("share", false))
 	_chk_share.disabled = not _room.get("pc", false)
 	_lbl_share_note.text = "They see the screens you have open here. They cannot control your PC." \
 		if _room.get("pc", false) else "Connect to your PC first: its screens are what you share."
+	if web and _room.get("pc", false):
+		_lbl_share_note.text = "Headsets see the screens you have open here. Browsers cannot."
 	for c in _people_list.get_children():
 		c.queue_free()
 	for p in people:
@@ -2122,7 +2139,8 @@ func _rebuild_rooms_list() -> void:
 		title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 		text.add_child(title)
 		var n: int = r.get("monitors", 1)
-		text.add_child(_label("%s · %d %s" % [r.ip, n, "person" if n == 1 else "people"], 17, UiTheme.INK_3))
+		text.add_child(_label("%s · %d %s%s" % [r.ip, n, "person" if n == 1 else "people",
+			" · phones and laptops too" if r.get("web", false) else ""], 17, UiTheme.INK_3))
 		var b := _button("Join", true)
 		b.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 		var ip: String = r.ip

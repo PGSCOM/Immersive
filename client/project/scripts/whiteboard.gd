@@ -226,6 +226,12 @@ func _clear_by(author: int) -> void:
 	var shown := _ink.get_children().filter(func(c): return c is Line2D and c.visible)
 	if shown.is_empty():
 		return
+	# Only the last clear can be taken back: what earlier ones hid goes, or a
+	# board used all day would keep every stroke ever drawn.
+	for c in _ink.get_children():
+		if not shown.has(c):
+			_ink.remove_child(c)
+			c.queue_free()
 	for s in shown:
 		s.visible = false
 	var marker := Control.new()

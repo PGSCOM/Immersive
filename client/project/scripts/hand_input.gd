@@ -278,7 +278,7 @@ func _let_go() -> void:
 	_hide_pointer_visual()
 
 func _drop_grab() -> void:
-	if _grab != null:
+	if is_instance_valid(_grab):  # its screen may have closed meanwhile
 		LaserDrag.drop(_grab, main_scene)
 	_grab = null
 

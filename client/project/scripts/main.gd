@@ -135,6 +135,9 @@ var _sw_decoders: Dictionary = {}
 
 ## Codec and size each monitor streams at, for the connection details.
 var _stream_info: Dictionary = {}
+## Monitor id -> frames in a row its hardware decoder refused.
+var _decoder_fails: Dictionary = {}
+const DECODER_FAILS_MAX := 60
 
 ## Last keyframe-request time per monitor (ms), to throttle loss recovery.
 var _last_keyframe_req_ms: Dictionary = {}
@@ -522,6 +525,8 @@ func disconnect_from_host() -> void:
 	if audio_receiver:
 		audio_receiver.stop()
 	_audio_on = false
+	_pending_virtual_id = -1
+	_match.clear()
 	current_state = State.DISCONNECTED
 	_show_screen_off(false)
 	active_monitor_ids.clear()
@@ -1130,7 +1135,8 @@ func _init_ui_overlay() -> void:
 		ui_overlay.set_notice("")
 		_room_address = ip
 		_save_config()
-		room.join(ip, port, pin))
+		room.join_any(ip, port, pin))
+	ui_overlay.room_hand_toggled.connect(func(up: bool): room.raise_hand(up))
 	ui_overlay.room_leave_requested.connect(func(): room.leave())
 	ui_overlay.room_seat_requested.connect(back_to_seat)
 	ui_overlay.room_permission_changed.connect(func(id: int, what: String, on: bool):
@@ -1218,6 +1224,8 @@ func _init_room() -> void:
 		_draw_on_remote_board.call_deferred()
 	if _cmdline_room == "open":
 		room.open(_room_port, _cmdline_room_pin)
+	elif _cmdline_room.begins_with("web:"):
+		room.join_web(_cmdline_room.trim_prefix("web:"), _room_port, _cmdline_room_pin)
 	elif _cmdline_room.is_valid_ip_address():
 		room.join(_cmdline_room, _room_port, _cmdline_room_pin)
 
@@ -1239,6 +1247,8 @@ func _on_room_changed() -> void:
 	if _was_in_room and not in_room:
 		back_to_seat()
 	_was_in_room = in_room
+	if world:
+		world.set_in_web_room(room.web != null and in_room)
 	_update_share()
 	if not ui_overlay:
 		return
@@ -1249,7 +1259,7 @@ func _on_room_changed() -> void:
 			ui_overlay.set_notice(_room_notice)
 
 func _room_view() -> Dictionary:
-	return {"state": room.state, "host": room.is_host, "address": room.address, "pin": room.pin,
+	return {"state": room.state, "web": room.web != null, "hand": room.hand_is_up(), "host": room.host_id() == room.my_id(), "address": room.address, "pin": room.pin,
 		"people": room.people(), "mic": room.mic_on, "share": share_screens,
 		"pc": current_state == State.CONNECTED or current_state == State.STREAMING}
 
@@ -1313,6 +1323,9 @@ func _update_room(delta: float) -> void:
 	if not room:
 		return
 	room.look_for_rooms(ui_overlay.is_shown() and ui_overlay.showing_room_tab())
+	room.floor_y = world.floor_y()
+	if room.web_place:
+		room.web_place.set_ground_shown(not passthrough_enabled)
 	if room.state != Room.State.IN:
 		return
 	# Where the whiteboard and the shared screens hang, twice a second (the
@@ -1878,8 +1891,18 @@ func _on_video_frame(monitor_id: int, frame_data: PackedByteArray, width: int, h
 				_request_keyframe(monitor_id, 1000)
 				return
 			_awaiting_idr.erase(monitor_id)
-		if not dec.submit(frame_data):
-			_request_keyframe(monitor_id)  # the decoder dropped it
+		if dec.submit(frame_data):
+			_decoder_fails.erase(monitor_id)
+			return
+		_request_keyframe(monitor_id)  # the decoder dropped it
+		_decoder_fails[monitor_id] = int(_decoder_fails.get(monitor_id, 0)) + 1
+		if _decoder_fails[monitor_id] >= DECODER_FAILS_MAX and _stream_info.has(monitor_id):
+			# It takes nothing any more (Android can reclaim a codec while the
+			# headset sleeps): a new one, from the next keyframe.
+			print("[Immersive-2] the decoder of monitor %d is stuck, opening another" % monitor_id)
+			var info: Dictionary = _stream_info[monitor_id]
+			_on_stream_started(monitor_id, info.w, info.h, info.codec)
+			_request_keyframe(monitor_id)
 		return
 
 	# Software MJPEG path (PC / iOS / web): hand the JPEG to the threaded decoder;
@@ -1975,6 +1998,10 @@ func _close_decoder(monitor_id: int) -> void:
 		_sw_decoders[monitor_id].close()
 		_sw_decoders.erase(monitor_id)
 	_awaiting_idr.erase(monitor_id)
+	_decoder_fails.erase(monitor_id)
+
+func _exit_tree() -> void:
+	_close_all_decoders()
 
 func _close_all_decoders() -> void:
 	for monitor_id in _decoders.keys():
@@ -1984,6 +2011,7 @@ func _close_all_decoders() -> void:
 		_sw_decoders[monitor_id].close()
 	_sw_decoders.clear()
 	_awaiting_idr.clear()
+	_decoder_fails.clear()
 	_stream_info.clear()
 
 ## Each frame: both decoder kinds onto their panels (VideoDecoder.show_on).
@@ -2532,7 +2560,7 @@ func _load_config() -> void:
 ## --im2-monitors=0,1,2 (monitors to stream once connected),
 ## --im2-pin=NNNNNN (pairing PIN for that host),
 ## --im2-virtual=WxH (ask the host for a virtual screen once connected),
-## --im2-room=open|IP (open / join a room), --im2-room-port=N, --im2-room-pin=N,
+## --im2-room=open|IP|web:IP (open / join a room, join a web room), --im2-room-port=N, --im2-room-pin=N,
 ## --im2-name=NAME (in the room), --im2-share (share the screens there),
 ## --im2-tone (a tone instead of the microphone), --im2-no-mic (nothing),
 ## --im2-board (show the whiteboard and draw a line on it), --im2-board-open

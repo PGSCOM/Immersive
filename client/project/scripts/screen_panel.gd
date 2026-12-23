@@ -435,8 +435,11 @@ func save_debug_png(path: String) -> bool:
 func scale_panel(delta_width: float) -> void:
 	set_panel_width(panel_width + delta_width)
 
+## The widest this one may be: a web room's big cloth is wider than MAX_WIDTH.
+var max_width := MAX_WIDTH
+
 func set_panel_width(width: float) -> void:
-	panel_width = clamp(width, MIN_WIDTH, MAX_WIDTH)
+	panel_width = clamp(width, MIN_WIDTH, max_width)
 	panel_height = panel_width / (float(screen_width) / float(screen_height))
 	_rebuild_mesh()
 
